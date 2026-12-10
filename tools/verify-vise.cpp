@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <cstring>
 #include "../src/vise-sdk/vise.h"
+#include "../src/radio-trial/MetadataRefresh.h"
 
 namespace {
 vise_tick_fn callback = nullptr;
@@ -26,6 +27,10 @@ vise_status_t VISE_CALL resolve(void*, vise_str_view_t, uint64_t*) { return VISE
 }
 
 int main() {
+    MetadataRefresh refresh;
+    if (refresh.publish(2, false) || refresh.publish(3, true) || refresh.publish(4, true) != 4 ||
+        refresh.publish(4, true) || refresh.publish(4, false) || refresh.publish(4, true) != 4 ||
+        refresh.publish(6, true) != 6) return 9;
     HMODULE module = LoadLibraryW(L"mods\\SpotifyRadioVise.asi");
     if (!module) return 1;
     const auto load = reinterpret_cast<vise_plugin_entry_fn>(GetProcAddress(module, "vise_plugin_init"));

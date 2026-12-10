@@ -29,6 +29,7 @@ RADIO_IMPORT void showNotification(const char*);
 #include "../spatial-radio/ModuleDirectory.h"
 #include "../spatial-radio/RadioLifetime.h"
 #include "DesktopBridge.h"
+#include "MetadataRefresh.h"
 #include "../spatial-radio/VehiclePosition.h"
 #include "../spatial-radio/SpatialSettings.h"
 namespace {

@@ -6,21 +6,10 @@ LayoutPass originalPass = nullptr;
 std::atomic<LONG> pendingSequence{0};
 
 void queueTrackChange(const DesktopBridge& bridge, bool enabled) {
-    static LONG lastSequence = 0;
-    static bool wasEnabled = false;
-    const bool stayedEnabled = enabled && wasEnabled;
-    wasEnabled = enabled;
-    if (!stayedEnabled) pendingSequence.store(0, std::memory_order_relaxed);
-
-    const LONG sequence = bridge.sequence;
-    if (!sequence || (sequence & 1) || sequence == lastSequence) return;
-    const bool queued = stayedEnabled && lastSequence;
-    char message[120]{};
-    std::snprintf(message, sizeof(message), "[SpotifyMetadataDiag] Bridge seq=%ld selectedAndOn=%d layoutQueued=%d",
-        sequence, enabled, queued);
-    logLine(message);
-    if (queued) pendingSequence.store(sequence, std::memory_order_release);
-    lastSequence = sequence;
+    static MetadataRefresh refresh;
+    const LONG sequence = refresh.publish(bridge.sequence, enabled);
+    if (sequence) pendingSequence.store(sequence, std::memory_order_release);
+    else if (!enabled) pendingSequence.store(0, std::memory_order_release);
 }
 
 uintptr_t liveText(uintptr_t registry, uint32_t count, uint32_t index, uint32_t expectedName) {
@@ -34,47 +23,60 @@ uintptr_t liveText(uintptr_t registry, uint32_t count, uint32_t index, uint32_t 
     return widget;
 }
 
-void refreshTrack(uintptr_t context, LONG sequence) {
+bool refreshTrack(uintptr_t context, LONG sequence) {
     traceUi(UiEvent::LayoutSeen, sequence, "native layout pass");
     uint32_t count = 0;
     uintptr_t registry = 0;
     if (!read(context + 0x12e4, count) || !read(context + 0x12e8, registry) || !registry) {
         traceUi(UiEvent::LayoutRegistry, sequence, "layout registry unavailable");
-        return;
+        return false;
     }
     const auto label = liveText(registry, count, mediaIndex.load(std::memory_order_relaxed), mediaTitle);
     if (!label || !rawEquals(label, spotifyLabel, true)) {
         traceUi(UiEvent::LayoutLabel, sequence, label ? "layout label differs" : "layout label unresolved");
-        return;
+        return false;
     }
     const auto title = liveText(registry, count, titleIndex.load(std::memory_order_relaxed), songTitle);
     const auto artist = liveText(registry, count, artistIndex.load(std::memory_order_relaxed), artistName);
     uint32_t style = 0;
     if (!title || !artist || !read(title + 0x12c, style) || style == radioOffStyle) {
         traceUi(UiEvent::LayoutWidgets, sequence, "layout missing text widgets or radio off");
-        return;
+        return false;
     }
 
     char titleValue[textCapacity]{}, artistValue[textCapacity]{};
     if (!readMetadata(true, titleValue, sequence) || !readMetadata(false, artistValue, sequence)) {
         traceUi(UiEvent::LayoutMetadata, sequence, "layout bridge snapshot unavailable");
-        return;
+        return false;
     }
-    LONG expected = sequence;
     if (receiverOff.load(std::memory_order_relaxed) ||
-        !pendingSequence.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
-    applyText(title, titleValue);
-    applyText(artist, artistValue);
-    char message[128]{};
-    std::snprintf(message, sizeof(message), "[SpotifyMetadataPreview] Track change seq=%ld title=%d artist=%d.",
-        sequence, rawEquals(title, titleValue), rawEquals(artist, artistValue));
-    logLine(message);
+        pendingSequence.load(std::memory_order_acquire) != sequence) return false;
+    if (!rawEquals(title, titleValue)) applyText(title, titleValue);
+    if (!rawEquals(artist, artistValue)) applyText(artist, artistValue);
+    return rawEquals(title, titleValue) && rawEquals(artist, artistValue);
 }
 
 void layoutPass(uintptr_t context) {
     originalPass(context);
     const LONG sequence = pendingSequence.load(std::memory_order_acquire);
-    if (sequence && !settingText) refreshTrack(context, sequence);
+    if (!sequence || settingText) return;
+    static thread_local LONG attempted = 0;
+    static thread_local unsigned retries = 0;
+    static thread_local ULONGLONG nextAttempt = 0;
+    const auto now = GetTickCount64();
+    if (attempted != sequence) {
+        attempted = sequence;
+        retries = 0;
+        nextAttempt = 0;
+    }
+    if (now < nextAttempt) return;
+    if (refreshTrack(context, sequence) || ++retries >= 6) {
+        LONG expected = sequence;
+        pendingSequence.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+        attempted = 0;
+    } else {
+        nextAttempt = now + 250;
+    }
 }
 
 bool installUiPass(uintptr_t base) {
