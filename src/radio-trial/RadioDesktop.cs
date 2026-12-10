@@ -320,6 +320,17 @@ internal static class RadioDesktop {
         return 0;
     }
 
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)]
+    static extern uint GetPrivateProfileString(string section, string key, string fallback,
+        StringBuilder value, uint size, string path);
+
+    static bool FolderMode(string folder) {
+        var mode = new StringBuilder(32);
+        GetPrivateProfileString("Source", "Mode", "app", mode, (uint)mode.Capacity,
+            Path.Combine(folder, "SpotifyRadio.ini"));
+        return String.Equals(mode.ToString(), "folder", StringComparison.OrdinalIgnoreCase);
+    }
+
     [MTAThread]
     static int Main(string[] args) {
         if(args.Length==1&&args[0]=="--self-test")return SelfTest();
@@ -344,6 +355,10 @@ internal static class RadioDesktop {
                                 return 4;
                             }
                             Note("Connected to LARP native radio station.");
+                            if(FolderMode(folder)) {
+                                game.WaitForExit();
+                                return 0;
+                            }
                             var stop=new ManualResetEvent(false);
                             var metadata=new Thread(()=>TrackWatcher(name,stop));
                             metadata.IsBackground=true;
