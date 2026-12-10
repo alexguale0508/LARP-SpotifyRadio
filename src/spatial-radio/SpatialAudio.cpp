@@ -19,6 +19,7 @@
 #include "SpatialBridge.h"
 #include "SpatialProcessor.h"
 #include "FolderPlayer.h"
+#include "FolderControls.h"
 
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::RuntimeClass;
@@ -525,9 +526,8 @@ int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wst
     bridge->magic = folder_radio::kMagic;
     wchar_t wheelName[80]{};
     swprintf_s(wheelName, L"Local\\LarpSpotifyRadio-%lu", pid);
-    const HANDLE wheelMap = OpenFileMappingW(FILE_MAP_WRITE, FALSE, wheelName);
-    auto* wheel = wheelMap ? static_cast<WheelBridge*>(MapViewOfFile(wheelMap, FILE_MAP_WRITE, 0, 0, sizeof(WheelBridge))) : nullptr;
-    if (wheel && wheel->magic != 0x53505231) { UnmapViewOfFile(wheel); wheel = nullptr; }
+    HANDLE wheelMap = nullptr;
+    WheelBridge* wheel = nullptr;
 
     ComPtr<IXAudio2> audio;
     IXAudio2MasteringVoice* master = nullptr;
@@ -549,13 +549,16 @@ int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wst
     }
 
     folder_radio::Player player;
-    spotify_radio::SpatialProcessor processor(spotify_radio::SpatialSettings::load());
+    const auto initialSettings = spotify_radio::SpatialSettings::load();
+    spotify_radio::SpatialProcessor processor(initialSettings);
+    float radioVolume = initialSettings.radioVolume;
     const auto applyIni = [&] {
         const bool shuffle = GetPrivateProfileIntW(L"Source", L"Shuffle", 1, ini.c_str()) != 0;
         const bool sub = GetPrivateProfileIntW(L"Source", L"Subfolders", 0, ini.c_str()) != 0;
         const auto folder = sourceFolder(ini);
         player.configure(folder, shuffle, sub);
-        processor.setRadioVolume(spotify_radio::SpatialSettings::load().radioVolume);
+        radioVolume = spotify_radio::SpatialSettings::load().radioVolume;
+        processor.setRadioVolume(radioVolume);
         std::printf("Folder: %ls (shuffle=%d subfolders=%d)\n", folder.empty() ? L"(not set)" : folder.c_str(), shuffle, sub);
     };
     applyIni();
@@ -567,6 +570,8 @@ int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wst
     unsigned submitted = 0;
     ULONGLONG nextIni = 0, nextPublish = 0;
     FILETIME seen{};
+    ULONGLONG nextControls = 0;
+    folder_radio::ControlInput controls(ini);
     std::string wheelTitle = "\x01", wheelArtist;
     bool pausedByGame = false, receiverMuted = false;
     constexpr unsigned frames = 882;  // 20 ms
@@ -582,7 +587,28 @@ int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wst
                 if (!first) applyIni();
             }
         }
-        const LONG cmd = InterlockedExchange(&bridge->cmd, 0);
+        LONG cmd = InterlockedExchange(&bridge->cmd, 0);
+        if (now >= nextControls) {
+            nextControls = now + 25;
+            const auto mode = InterlockedCompareExchange(&spatial->mode, 0, 0);
+            const auto tick = InterlockedCompareExchange64(&spatial->tick, 0, 0);
+            const auto pressed = controls.poll(pid, (mode & selectedMode) && tick > 0 && now - tick <= 400);
+            if (pressed & 1) cmd |= player.playing() ? folder_radio::kPause : folder_radio::kPlay;
+            if (pressed & 2) cmd |= folder_radio::kNext;
+            if (pressed & 4) cmd |= folder_radio::kPrev;
+            if (pressed & 24) {
+                const float change = ((pressed & 8) ? 0.05f : 0.0f) - ((pressed & 16) ? 0.05f : 0.0f);
+                const float adjusted = std::clamp(radioVolume + change, 0.0f, 1.0f);
+                if (adjusted != radioVolume) {
+                    wchar_t value[16]{};
+                    swprintf_s(value, L"%.2f", adjusted);
+                    if (WritePrivateProfileStringW(L"Spatial", L"RadioVolume", value, ini.c_str())) {
+                        radioVolume = adjusted;
+                        processor.setRadioVolume(adjusted);
+                    }
+                }
+            }
+        }
         if (cmd) {
             player.command(cmd);
             if (cmd & (folder_radio::kPlay | folder_radio::kPause)) pausedByGame = false;  // the player took over
@@ -594,6 +620,20 @@ int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wst
         }
         if (now >= nextPublish) {
             nextPublish = now + 100;
+            if (!wheel) {
+                wheelMap = OpenFileMappingW(FILE_MAP_WRITE, FALSE, wheelName);
+                if (wheelMap) {
+                    wheel = static_cast<WheelBridge*>(MapViewOfFile(wheelMap, FILE_MAP_WRITE, 0, 0, sizeof(WheelBridge)));
+                    if (wheel && wheel->magic != 0x53505231) {
+                        UnmapViewOfFile(wheel);
+                        wheel = nullptr;
+                    }
+                    if (!wheel) {
+                        CloseHandle(wheelMap);
+                        wheelMap = nullptr;
+                    }
+                }
+            }
             player.publish(*bridge);
             if (wheel) {
                 std::string title, artist;

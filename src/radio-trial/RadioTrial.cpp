@@ -477,7 +477,7 @@ void trial() {
         const bool dialogue = audible && canReadDialogue &&
             (vehicle_position::call<uint32_t>(dialogueNative, 0ull) & 0xff) != 0;
         const bool cinematic = audible && canReadCinematic && (call(cinematicNative) & 0xff) != 0;
-        publishSpatial(*spatial, gain, seated, dialogue, cinematic, receiverOff);
+        publishSpatial(*spatial, gain, seated, dialogue, cinematic, receiverOff, selected);
         if (bridge) {
             metadata_preview::diagnosticSelected.store(selected, std::memory_order_relaxed);
             metadata_preview::queueTrackChange(*bridge, selected && seated && !receiverOff);
