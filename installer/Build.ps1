@@ -84,7 +84,7 @@ $exe = [IO.Path]::Combine($PSScriptRoot, 'dist', 'SpotifyRadioSetup.exe')
 $zip = (Resolve-Path -LiteralPath $zip).Path
 $source = (Resolve-Path -LiteralPath "$PSScriptRoot/src/Setup.cs").Path
 $manifest = (Resolve-Path -LiteralPath "$PSScriptRoot/src/Setup.manifest").Path
-& $csc /nologo /warnaserror /optimize+ /target:winexe /platform:x64 /codepage:65001 "/out:$exe" "/win32manifest:$manifest" "/resource:$zip,SpotifyRadio.Payload" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll $source "$sourceRoot/src/common/RunnerIdentity.cs"
+& $csc /nologo /warnaserror /optimize+ /target:winexe /platform:x64 /codepage:65001 "/out:$exe" "/win32manifest:$manifest" "/resource:$zip,SpotifyRadio.Payload" /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll /r:System.Web.Extensions.dll $source (Join-Path $sourceRoot 'src\common\RunnerIdentity.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Could not compile the GUI.' }
 $temp = Join-Path $TestTempRoot ('sr-' + [Guid]::NewGuid().ToString('N').Substring(0,12))
 $null = New-Item -ItemType Directory -Path $temp
