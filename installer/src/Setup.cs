@@ -429,10 +429,10 @@ sealed class Setup : Form
         if (String.IsNullOrWhiteSpace(input) || !Directory.Exists(input)) return null;
         var folder = new DirectoryInfo(input);
         if (Same(folder.Name, "mods") && folder.Parent != null) folder = folder.Parent;
-        if (Same(folder.Name, "bin") && folder.Parent != null && File.Exists(Path.Combine(folder.FullName, "larp.exe")))
+        if (Same(folder.Name, "bin") && folder.Parent != null && RunnerIdentity.HasLarp(folder.FullName))
             folder = folder.Parent;
-        return File.Exists(Path.Combine(folder.FullName, "larp.exe")) ||
-               File.Exists(Path.Combine(folder.FullName, "bin", "larp.exe")) ? folder.FullName : null;
+        return RunnerIdentity.HasLarp(folder.FullName) ||
+               RunnerIdentity.HasLarp(Path.Combine(folder.FullName, "bin")) ? folder.FullName : null;
     }
 
     static void ReadRegisteredRoots(List<string> candidates)

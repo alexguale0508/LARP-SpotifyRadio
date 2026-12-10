@@ -273,7 +273,7 @@ internal static class RadioDesktop {
 
     static bool MatchesLarpLayout(string helperFolder, string executable) {
         var directory = Path.GetDirectoryName(Path.GetFullPath(executable));
-        if (!String.Equals(Path.GetFileName(executable), "larp.exe", StringComparison.OrdinalIgnoreCase))
+        if (!RunnerIdentity.IsLarp(executable))
             return false;
         string mods = Path.GetFullPath(helperFolder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (String.Equals(mods, Path.Combine(directory, "mods"), StringComparison.OrdinalIgnoreCase))

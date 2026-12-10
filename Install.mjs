@@ -30,7 +30,7 @@ async function hash(filename) {
 function requireStopped() {
     if (process.platform !== 'win32') throw new Error('This package requires Windows.');
     const list = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        '(Get-Process -ErrorAction Stop).ProcessName'], {encoding: 'utf8', windowsHide: true});
+        'Get-Process -ErrorAction Stop | ForEach-Object { $_.ProcessName; if ($_.Path) { ([Diagnostics.FileVersionInfo]::GetVersionInfo($_.Path)).OriginalFilename -replace "[.]exe$", "" } }'], {encoding: 'utf8', windowsHide: true});
     assert(list.status === 0, 'Unable to check running programs.');
     const active = list.stdout.split(/\r?\n/).map(name => name.trim()).filter(name =>
         /^(?:larp(?!gpufixer$)\S*|game_scarlett\S*|SpotifySpatialAudio|SpotifyRadioMetadata)$/i.test(name));
@@ -92,7 +92,8 @@ function installationLayout(argument) {
         }
         return {root, ...location};
     }
-    const eligible = exists(path.join(bin, 'larp.exe')) ? locations : locations.slice(0, 1);
+    const eligible = exists(path.join(bin, 'larp.exe')) || exists(path.join(bin, 'mods', 'ViceHook.dll'))
+        ? locations : locations.slice(0, 1);
     const chosen = eligible.find(location => exists(path.join(location.mods, 'ViceHook.dll'))) ?? locations[0];
     return {root, mods: chosen.mods, journal: locations[0].journal};
 }
