@@ -107,8 +107,7 @@ inline Tags readTags(const std::wstring& path) {
     return t;
 }
 
-// The cover embedded in the file, as a PNG in %TEMP%\LarpRadio named by its content, so one album is one file.
-// "" when the file has no cover (the shell then has no thumbnail to give).
+// Store a single current thumbnail per helper process.
 inline std::wstring extractCover(const std::wstring& path) {
     ComPtr<IShellItemImageFactory> item;
     if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item)))) return {};
@@ -119,21 +118,18 @@ inline std::wstring extractCover(const std::wstring& path) {
     if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
         ComPtr<IWICBitmap> bmp;
         UINT w = 0, h = 0;
-        if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapUseAlpha, &bmp)) && SUCCEEDED(bmp->GetSize(&w, &h)) && w && h) {
+        if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapUseAlpha, &bmp)) &&
+            SUCCEEDED(bmp->GetSize(&w, &h)) && w && h && w <= 1024 && h <= 1024) {
             std::vector<uint8_t> px(size_t(w) * h * 4);
             if (SUCCEEDED(bmp->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) {
-                uint64_t hash = 1469598103934665603ull;  // FNV-1a over the pixels
-                for (uint8_t b : px) { hash ^= b; hash *= 1099511628211ull; }
-                wchar_t tmp[MAX_PATH];
-                if (GetTempPathW(MAX_PATH, tmp)) {
-                    const std::wstring dir = std::wstring(tmp) + L"LarpRadio\\";
+                wchar_t tmp[MAX_PATH]{};
+                const DWORD length = GetTempPathW(MAX_PATH, tmp);
+                if (length && length < MAX_PATH) {
+                    const std::wstring dir = std::wstring(tmp) + L"SpotifyRadio\\";
                     CreateDirectoryW(dir.c_str(), nullptr);
-                    wchar_t name[48];
-                    swprintf(name, 48, L"folder-cover-%016llx.png", static_cast<unsigned long long>(hash));
-                    const std::wstring file = dir + name;
-                    if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                        result = file;
-                    } else {
+                    const std::wstring file = dir + L"cover-" + std::to_wstring(GetCurrentProcessId()) + L".png";
+                    DeleteFileW(file.c_str());
+                    {
                         ComPtr<IWICStream> stream;
                         ComPtr<IWICBitmapEncoder> enc;
                         ComPtr<IWICBitmapFrameEncode> frame;
@@ -302,6 +298,7 @@ private:
             std::lock_guard<std::mutex> g(m_);  // it played to the end: next track
             if (!list_.empty()) index_ = (index_ + 1) % list_.size();
         }
+        if (!cover_.empty()) DeleteFileW(cover_.c_str());
         MFShutdown();
         CoUninitialize();
     }
@@ -334,6 +331,7 @@ private:
         PropVariantClear(&pv);
 
         const Tags tags = readTags(path);
+        if (!cover_.empty()) DeleteFileW(cover_.c_str());
         const std::wstring cover = extractCover(path);
         {
             std::lock_guard<std::mutex> g(m_);
