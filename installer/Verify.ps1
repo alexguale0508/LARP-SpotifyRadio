@@ -36,7 +36,14 @@ try {
         $mods = if ($kind -eq 'bin') { "$root/bin/mods" } else { "$root/mods" }
         $null = New-Item -ItemType Directory -Path $mods,"$root/bin" -Force
         Copy-Item -LiteralPath $fixtureExe -Destination "$root/bin/larp.exe"
-        Set-Content -LiteralPath "$mods/ViceHook.dll" -Value 'Test fixture'
+        $pe = [byte[]]::new(128)
+        [BitConverter]::GetBytes([uint16]0x5a4d).CopyTo($pe, 0)
+        [BitConverter]::GetBytes([uint32]64).CopyTo($pe, 60)
+        [BitConverter]::GetBytes([uint32]0x4550).CopyTo($pe, 64)
+        [BitConverter]::GetBytes([uint16]0x8664).CopyTo($pe, 68)
+        [BitConverter]::GetBytes([uint16]0x2000).CopyTo($pe, 86)
+        [BitConverter]::GetBytes([uint16]0x20b).CopyTo($pe, 88)
+        [IO.File]::WriteAllBytes("$mods/ViceHook.dll", $pe)
         Set-Content -LiteralPath "$mods/OtherMod.asi" -Value 'Independent fixture'
         $other = Digest "$mods/OtherMod.asi"
         $status = RunEngine 'status' $root $null | ConvertFrom-Json

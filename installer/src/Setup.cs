@@ -59,11 +59,17 @@ sealed class Engine : IDisposable
 
     public string Run(string action, string root, string game, Action<string> progress)
     {
+        return Run(action, root, game, progress, null);
+    }
+
+    public string Run(string action, string root, string game, Action<string> progress, string loader)
+    {
         Extract();
         string script = Path.Combine(directory, "engine", "Install.mjs");
         var start = new ProcessStartInfo(Path.Combine(directory, "node.exe"),
             Quote(script) + " " + Quote(action) + " " + Quote(root) +
-            (String.IsNullOrWhiteSpace(game) ? "" : " " + Quote(game))) {
+            (String.IsNullOrWhiteSpace(game) ? "" : " " + Quote(game)) +
+            (String.IsNullOrWhiteSpace(loader) ? "" : " " + Quote("--loader=" + loader))) {
             WorkingDirectory = Path.GetDirectoryName(script), UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
@@ -120,6 +126,14 @@ sealed class Engine : IDisposable
     }
 }
 
+sealed class LoaderStatus
+{
+    public bool installed { get; set; }
+    public bool available { get; set; }
+    public string reason { get; set; }
+    public string mods { get; set; }
+}
+
 sealed class Layout
 {
     public string root { get; set; }
@@ -130,6 +144,8 @@ sealed class Layout
     public bool vise { get; set; }
     public bool pending { get; set; }
     public string loader { get; set; }
+    public bool installedLoaderAvailable { get; set; }
+    public Dictionary<string, LoaderStatus> loaders { get; set; }
 }
 
 sealed class Setup : Form
@@ -150,6 +166,8 @@ sealed class Setup : Form
         install = new Button(), update = new Button(), uninstall = new Button(),
         mixer = new Button(), confirm = new Button(), verify = new Button(), setupAudio = new Button(),
         diagnose = new Button();
+    readonly RadioButton loaderAuto = new RadioButton(), loaderVice = new RadioButton(), loaderVise = new RadioButton();
+    readonly Label loaderTitle = new Label(), loaderDetails = new Label(), loaderNotice = new Label();
     readonly ProgressBar progress = new ProgressBar();
     readonly LinkLabel legal = new LinkLabel();
     readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer();
@@ -164,8 +182,8 @@ sealed class Setup : Form
         Text = "Spotify Radio Setup";
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(840, 720);
-        MinimumSize = new Size(760, 710);
+        ClientSize = new Size(840, 795);
+        MinimumSize = new Size(760, 740);
         BackColor = Background;
         ForeColor = Foreground;
         Font = new Font("Segoe UI", 10);
@@ -177,7 +195,7 @@ sealed class Setup : Form
         refresh.Tick += async (sender, e) => { refresh.Stop(); await Inspect(false); };
         root.TextChanged += (sender, e) => {
             if (changing) return;
-            layout = null; manualGame = false; game.Clear(); UpdateButtons();
+            layout = null; manualGame = false; game.Clear(); ResetLoader(); UpdateButtons();
             refresh.Stop(); refresh.Start();
         };
         game.TextChanged += (sender, e) => { if (!changing) manualGame = true; };
@@ -270,9 +288,9 @@ sealed class Setup : Form
         };
         language.SelectedIndexChanged += (sender, e) => { spanish = language.SelectedIndex == 1; Translate(); };
         header.Controls.Add(language, 1, 0);
-        Add(body, header, 60);
-        Add(body, Caption(subtitle, "", 10, Green), 32);
-        Add(body, Caption(rootLabel, "", 11, Foreground), 32);
+        Add(body, header, 54);
+        Add(body, Caption(subtitle, "", 10, Green), 27);
+        Add(body, Caption(rootLabel, "", 11, Foreground), 27);
         foreach (var button in new[]{browse, browseGame, detect, update, uninstall, mixer, confirm, verify, setupAudio, diagnose}) Style(button, false);
         Style(install, true);
         Field(root);
@@ -285,7 +303,7 @@ sealed class Setup : Form
         var pathButtons = Row(browse, detect);
         pathButtons.AutoSize = true;
         pathRow.Controls.Add(pathButtons, 1, 0);
-        Add(body, pathRow, 46);
+        Add(body, pathRow, 42);
 
         Add(body, Caption(gameLabel, "", 10, Muted), 25);
         var gameRow = Table(2);
@@ -293,8 +311,19 @@ sealed class Setup : Form
         gameRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         gameRow.Controls.Add(game, 0, 0);
         gameRow.Controls.Add(browseGame, 1, 0);
-        Add(body, gameRow, 43);
-        Add(body, Caption(state, "", 10, Muted), 29);
+        Add(body, gameRow, 42);
+        Add(body, Caption(state, "", 10, Muted), 26);
+        Add(body, Caption(loaderTitle, "", 10, Foreground), 22);
+        foreach (var option in new[]{loaderAuto, loaderVice, loaderVise}) {
+            option.AutoSize = true;
+            option.ForeColor = Foreground;
+            option.Margin = new Padding(0, 4, 18, 3);
+            option.CheckedChanged += (sender, e) => UpdateButtons();
+        }
+        Add(body, Row(loaderAuto, loaderVice, loaderVise), 27);
+        Add(body, Caption(loaderDetails, "", 9, Muted), 38);
+        Add(body, Caption(loaderNotice, "", 9, Warning), 25);
+        ResetLoader();
         Add(body, Row(install, update, uninstall), 45);
 
         var audio = Table(1);
@@ -347,8 +376,8 @@ sealed class Setup : Form
 
     void Translate()
     {
-        subtitle.Text = T("Installer  ·  v1.1.3 experimental", "Instalador  ·  v1.1.3 experimental");
-        rootLabel.Text = T("LARP installation", "Instalación de LARP");
+        subtitle.Text = T("Installer  ·  v2.0.0-rc.1", "Instalador  ·  v2.0.0-rc.1");
+        rootLabel.Text = T("Runner folder", "Carpeta del runner");
         root.AccessibleName = rootLabel.Text;
         gameLabel.Text = T("Game folder  ·  optional if LARP already knows it", "Carpeta del juego  ·  opcional si LARP ya la conoce");
         game.AccessibleName = gameLabel.Text;
@@ -357,6 +386,10 @@ sealed class Setup : Form
         install.Text = T("Install", "Instalar");
         update.Text = layout != null && layout.pending ? T("Recover", "Recuperar") : T("Update", "Actualizar");
         uninstall.Text = T("Uninstall", "Desinstalar");
+        loaderTitle.Text = T("Mod loader", "Cargador de mods");
+        loaderAuto.Text = T("Automatic detection", "Detección automática");
+        loaderVice.Text = "ViceHook";
+        loaderVise.Text = "VISE";
         audioTitle.Text = T("Spotify audio", "Audio de Spotify");
         audioGuide.Text = T(
             "Close LARP and play Spotify on This computer. Check your outputs, then use the mixer to move only Spotify to a physically silent alternative. Keep LARP on your usual output. Confirm and listen to the short test before opening LARP.",
@@ -373,15 +406,66 @@ sealed class Setup : Form
         UpdateButtons();
     }
 
+    void ResetLoader() { loaderAuto.Checked = true; }
+
+    LoaderStatus Loader(string id)
+    {
+        LoaderStatus result;
+        return layout != null && layout.loaders != null && layout.loaders.TryGetValue(id, out result) ? result : null;
+    }
+
+    string LoaderLabel(string id) { return id == "vise" ? "VISE" : "ViceHook"; }
+
+    string LoaderSummary(string id)
+    {
+        var candidate = Loader(id);
+        var label = LoaderLabel(id) + "  ";
+        if (candidate == null || !candidate.installed) return label + T("not found", "no detectado");
+        if (candidate.available) return label + T("installed and compatible", "instalado y compatible");
+        switch (candidate.reason) {
+            case "missingProxy": return label + T("detected · needs the VISE x64 xinput1_4.dll proxy", "detectado · requiere el proxy x64 xinput1_4.dll de VISE");
+            case "invalidImage": return label + T("detected · a readable Windows x64 DLL is required", "detectado · requiere una DLL Windows x64 legible");
+            case "redirected": return label + T("detected · the mods folder is redirected or invalid", "detectado · la carpeta de mods está redirigida o no es válida");
+            default: return label + T("detected · requirements not met", "detectado · no cumple los requisitos");
+        }
+    }
+
+    string RequestedLoader()
+    {
+        return loaderVice.Checked ? "vicehook" : loaderVise.Checked ? "vise" : "auto";
+    }
+
+    string SelectedLoader()
+    {
+        if (layout == null) return null;
+        string choice = RequestedLoader();
+        if (choice == "auto") {
+            if (layout.viceHook == layout.vise) return null;
+            choice = layout.vise ? "vise" : "vicehook";
+            if (layout.installed && choice != layout.loader) return null;
+        }
+        var candidate = Loader(choice);
+        if (candidate == null || !candidate.available) return null;
+        return layout.installed && choice == layout.loader && !layout.installedLoaderAvailable ? null : choice;
+    }
+
     void UpdateButtons()
     {
         root.Enabled = browse.Enabled = detect.Enabled =
             language.Enabled = mixer.Enabled = !busy;
         game.Enabled = browseGame.Enabled = !busy && (layout == null || !layout.installed);
         bool ready = !busy && layout != null;
-        install.Enabled = ready && !layout.pending && !layout.installed && (layout.viceHook || layout.vise);
-        update.Enabled = ready && (layout.pending || (layout.installed && (layout.viceHook || layout.vise)));
-        update.Text = ready && layout.pending ? T("Recover", "Recuperar") : T("Update", "Actualizar");
+        string selected = SelectedLoader();
+        bool canSelect = ready && !layout.pending;
+        loaderVice.Enabled = canSelect && layout.viceHook && (!layout.installed || layout.loader != "vicehook" || layout.installedLoaderAvailable);
+        loaderVise.Enabled = canSelect && layout.vise && (!layout.installed || layout.loader != "vise" || layout.installedLoaderAvailable);
+        loaderAuto.Enabled = canSelect && layout.viceHook != layout.vise &&
+            (!layout.installed || ((layout.loader == "vise") == layout.vise && layout.installedLoaderAvailable));
+        install.Enabled = canSelect && !layout.installed && selected != null;
+        update.Enabled = ready && (layout.pending || (layout.installed && selected != null));
+        update.Text = ready && layout.pending ? T("Recover", "Recuperar") :
+            ready && layout.installed && selected != null && selected != layout.loader
+                ? T("Change loader", "Cambiar cargador") : T("Update", "Actualizar");
         uninstall.Enabled = confirm.Enabled = verify.Enabled = ready && layout.installed && !layout.pending;
         setupAudio.Enabled = diagnose.Enabled = ready;
         foreach (var button in new[]{install, update}) {
@@ -390,17 +474,26 @@ sealed class Setup : Form
             button.FlatAppearance.BorderColor = button.Enabled ? Green : Border;
         }
         if (layout == null) {
-            state.Text = T("Select the folder that contains LARP or its bin folder.",
-                           "Selecciona la carpeta que contiene LARP o su carpeta bin.");
+            state.Text = T("Select the runner folder or its bin folder.",
+                           "Selecciona la carpeta del runner o su carpeta bin.");
             state.ForeColor = Muted;
+            loaderDetails.Text = loaderNotice.Text = "";
             return;
         }
         state.ForeColor = layout.viceHook || layout.vise ? Green : Warning;
-        var folder = Same(layout.mods, Path.Combine(layout.root, "bin", "mods")) ? Path.Combine("bin", "mods") : "mods";
-        state.Text = folder + "   ·   " +
-            (layout.vise ? T("VISE found", "VISE detectado") : layout.viceHook ? T("ViceHook found", "ViceHook detectado") : T("Mod loader missing", "Falta el cargador de mods")) +
-            "   ·   " + (layout.installed ? T("Spotify Radio installed", "Spotify Radio instalado")
-                                         : T("Spotify Radio absent", "Spotify Radio sin instalar"));
+        state.Text = layout.installed ? T("Spotify Radio installed with ", "Spotify Radio instalado con ") + LoaderLabel(layout.loader)
+            : T("Spotify Radio is not installed", "Spotify Radio sin instalar");
+        loaderDetails.Text = LoaderSummary("vicehook") + Environment.NewLine + LoaderSummary("vise");
+        if (layout.pending) loaderNotice.Text = T("Recover the interrupted operation before choosing a loader.", "Recupera la operación interrumpida antes de elegir un cargador.");
+        else if (layout.viceHook && layout.vise)
+            loaderNotice.Text = RequestedLoader() == "auto"
+                ? T("Both loaders are available. Select ViceHook or VISE.", "Ambos cargadores están disponibles. Elige ViceHook o VISE.")
+                : T("Automatic detection requires exactly one compatible loader.", "La detección automática requiere un único cargador compatible.");
+        else if (layout.installed && !layout.installedLoaderAvailable)
+            loaderNotice.Text = T("The registered loader is unavailable at its installed path.", "El cargador registrado no está disponible en su ruta instalada.");
+        else if (!layout.viceHook && !layout.vise)
+            loaderNotice.Text = T("No compatible loader found in this folder.", "No se encontró un cargador compatible en esta carpeta.");
+        else loaderNotice.Text = "";
     }
 
     static bool Same(string left, string right) { return String.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
@@ -425,6 +518,7 @@ sealed class Setup : Form
         changing = false;
         manualGame = false;
         layout = null;
+        ResetLoader();
         lastPreview = null;
     }
 
@@ -591,6 +685,10 @@ sealed class Setup : Form
             T("Confirm only if Spotify is playing on a separate output that you cannot physically hear.",
               "Confirma solo si Spotify está reproduciendo en una salida separada que no se escucha físicamente."),
             confirm.Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        bool changesLoader = action == "install" || action == "update";
+        if (changesLoader && SelectedLoader() == null) { UpdateButtons(); return; }
+        string loaderArgument = changesLoader ? RequestedLoader() : null;
+        bool migrated = action == "update" && SelectedLoader() != layout.loader;
         string selected = layout.root;
         string gameFolder = action == "install" ? game.Text.Trim() : null;
         Begin(T("Preparing…", "Preparando…"));
@@ -598,7 +696,7 @@ sealed class Setup : Form
         if (action == "audio" || previewStarted) lastPreview = null;
         try {
             string result = await Task.Run(() => engine.Run(action, selected, gameFolder,
-                stage => BeginInvoke((Action)(() => ShowStage(stage)))));
+                stage => BeginInvoke((Action)(() => ShowStage(stage))), loaderArgument));
             if (action == "audio") {
                 previewStarted = true;
                 result += Environment.NewLine + await Task.Run(() => engine.Run(
@@ -609,7 +707,8 @@ sealed class Setup : Form
             switch (action) {
                 case "install": status.Text = T("Installed. Configure Spotify audio before opening LARP.", "Instalado. Configura el audio de Spotify antes de abrir LARP."); break;
                 case "recover": status.Text = T("Recovery complete.", "Recuperación completada."); break;
-                case "update": status.Text = T("Updated. Your configuration was preserved.", "Actualizado. Se conservó tu configuración."); break;
+                case "update": status.Text = migrated ? T("Loader changed. Your configuration was preserved.", "Se cambió el cargador y se conservó tu configuración.") :
+                    T("Updated. Your configuration was preserved.", "Actualizado. Se conservó tu configuración."); break;
                 case "uninstall": status.Text = T("Uninstalled. Personal settings were kept.", "Desinstalado. Se conservó la configuración personal."); break;
                 default:
                     RememberPreview(result);
@@ -740,7 +839,13 @@ sealed class Setup : Form
         string message = error.Message;
         var checks = AudioResults(message);
         if (checks.Count > 0) status.Text = AudioAdvice(Int32.Parse(checks[checks.Count-1].Groups[1].Value, CultureInfo.InvariantCulture));
-        else if (message.Contains("Close LARP")) status.Text = T("Close LARP and its helpers, then retry. You can leave Spotify open.", "Cierra LARP y sus auxiliares. Puedes dejar Spotify abierto.");
+        else if (message.Contains("Close the game runner")) status.Text = T("Close the runner and its helpers, then retry. You can leave Spotify open.", "Cierra el runner y sus auxiliares. Puedes dejar Spotify abierto.");
+        else if (message.Contains("Choose ViceHook") || message.Contains("Choose the new mod loader"))
+            status.Text = T("Select ViceHook or VISE to continue.", "Elige ViceHook o VISE para continuar.");
+        else if (message.Contains("different SpotifyRadio.ini"))
+            status.Text = T("The destination already has different settings. Save that INI separately and try again.", "El destino ya tiene otra configuración. Guarda ese INI por separado y vuelve a intentar.");
+        else if (message.Contains("Selected mod loader") || message.Contains("registered mod loader") || message.Contains("No compatible mod loader"))
+            status.Text = T("The selected loader does not meet the requirements. Check loader detection.", "El cargador seleccionado no cumple los requisitos. Revisa la detección.");
         else if (message.Contains("output") || message.Contains("Audio route")) status.Text = T("Spotify output could not be verified. Check the mixer and try again.", "No se pudo verificar la salida de Spotify. Revisa el mezclador y vuelve a intentar.");
         else if (message.Contains("Unsupported") || message.Contains("Original backup") || message.Contains("resource"))
             status.Text = T("The game resources or backups did not pass verification. See details.", "Los recursos del juego o sus respaldos no pasaron la verificación. Revisa los detalles.");
@@ -750,22 +855,56 @@ sealed class Setup : Form
         else status.Text = T("The operation could not finish. See details below.", "La operación no se completó. Consulta los detalles.");
     }
 
+    static void LoaderFixture(string filename)
+    {
+        var pe = new byte[128];
+        BitConverter.GetBytes((ushort)0x5a4d).CopyTo(pe, 0);
+        BitConverter.GetBytes((uint)64).CopyTo(pe, 60);
+        BitConverter.GetBytes((uint)0x4550).CopyTo(pe, 64);
+        BitConverter.GetBytes((ushort)0x8664).CopyTo(pe, 68);
+        BitConverter.GetBytes((ushort)0x2000).CopyTo(pe, 86);
+        BitConverter.GetBytes((ushort)0x20b).CopyTo(pe, 88);
+        File.WriteAllBytes(filename, pe);
+    }
+
     static int SelfTest()
     {
-        using (var driver = new Engine()) {
+        using (var driver = new Engine())
+        using (var form = new Setup()) {
             string path = Path.Combine(Path.GetTempPath(), "Spotify setup test " + Guid.NewGuid().ToString("N"));
-            var bin = Path.Combine(path, "bin");
-            var mods = Path.Combine(bin, "mods");
+            string bin = Path.Combine(path, "bin"), mods = Path.Combine(bin, "mods");
+            string vice = Path.Combine(mods, "ViceHook.dll"), vise = Path.Combine(bin, "vise_core.dll");
+            string proxy = Path.Combine(bin, "xinput1_4.dll"), runner = Path.Combine(bin, "larp.exe");
             Directory.CreateDirectory(mods);
             try {
-                File.WriteAllText(Path.Combine(bin, "larp.exe"), "");
-                File.WriteAllText(Path.Combine(mods, "ViceHook.dll"), "");
+                File.WriteAllText(runner, "");
                 if (!Same(FindRoot(mods), path) || !Same(FindRoot(bin), path)) return 11;
-                var result = new JavaScriptSerializer().Deserialize<Layout>(driver.Run("status", path, null, stage => {}));
-                if (!Same(result.root, path) || !Same(result.mods, mods) || result.installed || !result.viceHook) return 12;
+                var serializer = new JavaScriptSerializer();
+                Action refresh = () => {
+                    form.layout = serializer.Deserialize<Layout>(driver.Run("status", path, null, null));
+                    form.ResetLoader();
+                    form.UpdateButtons();
+                };
+                refresh();
+                if (!Same(form.layout.root, path) || form.install.Enabled || form.loaderVice.Enabled || form.loaderVise.Enabled) return 12;
+                LoaderFixture(vice);
+                refresh();
+                if (!Same(form.layout.mods, mods) || !form.loaderAuto.Enabled || !form.install.Enabled || form.loaderVise.Enabled) return 14;
+                LoaderFixture(vise);
+                refresh();
+                if (form.Loader("vise").reason != "missingProxy" || form.loaderVise.Enabled) return 15;
+                LoaderFixture(proxy);
+                refresh();
+                if (form.loaderAuto.Enabled || form.install.Enabled || !form.loaderVice.Enabled || !form.loaderVise.Enabled) return 16;
+                form.loaderVise.Checked = true;
+                if (!form.install.Enabled || form.SelectedLoader() != "vise") return 17;
+                form.loaderVice.Checked = true;
+                if (!form.install.Enabled || form.SelectedLoader() != "vicehook") return 18;
+                File.Delete(vice);
+                refresh();
+                if (!form.loaderAuto.Enabled || !form.install.Enabled || form.loaderVice.Enabled || form.SelectedLoader() != "vise") return 19;
             } finally {
-                File.Delete(Path.Combine(mods, "ViceHook.dll"));
-                File.Delete(Path.Combine(bin, "larp.exe"));
+                foreach (string file in new[]{vice, vise, proxy, runner}) File.Delete(file);
                 Directory.Delete(mods);
                 Directory.Delete(bin);
                 Directory.Delete(path);
