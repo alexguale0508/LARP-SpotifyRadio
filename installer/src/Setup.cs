@@ -18,7 +18,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Spotify Radio Installer")]
 [assembly: AssemblyTitle("Spotify Radio Installer")]
 [assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyInformationalVersion("2.0.0-rc.1-development")]
+[assembly: AssemblyInformationalVersion("2.0.0-rc.1")]
 
 sealed class Engine : IDisposable
 {
