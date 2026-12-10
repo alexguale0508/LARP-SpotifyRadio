@@ -828,8 +828,9 @@ int main(int argc, char** argv) {
     auto* spatial = mapping ? static_cast<SpatialBridge*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0,
                                                                          sizeof(SpatialBridge))) : nullptr;
     const auto source = AudioSource::load(ini.c_str());
+    int result = (game && spatial && source.mode != AudioSource::Mode::Disabled) ? 0 : 3;
     if (game && spatial && source.mode == AudioSource::Mode::Folder) {
-        runFolderMode(pid, game, spatial, ini);
+        result = runFolderMode(pid, game, spatial, ini);
     } else if (game && spatial && (source.mode == AudioSource::Mode::Spotify || source.mode == AudioSource::Mode::External)) {
         SetLastError(ERROR_SUCCESS);
         const HANDLE owner = CreateMutexW(nullptr, TRUE, L"Local\\LarpSpotifyAudioRouteOwner");
@@ -854,7 +855,6 @@ int main(int argc, char** argv) {
     if (spatial) UnmapViewOfFile(spatial);
     if (mapping) CloseHandle(mapping);
     if (source.mode == AudioSource::Mode::Disabled) std::printf("Invalid media source configuration.\n");
-    const int result = (game && spatial && source.mode != AudioSource::Mode::Disabled) ? 0 : 3;
     RoUninitialize();
     return result;
 }

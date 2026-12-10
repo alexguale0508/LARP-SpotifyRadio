@@ -22,12 +22,27 @@ const resources = [
 ];
 function requireStopped() {
     if (process.platform !== 'win32') throw new Error('This package requires Windows.');
+    // Official 0.5.2 has no OriginalFilename. Keep the same release identity as RunnerIdentity.cs.
+    const identify = [
+        'Get-Process -ErrorAction Stop | ForEach-Object {',
+        '  $_.ProcessName',
+        '  $image = $_.Path',
+        '  if ($image) {',
+        '    try {',
+        '      ([Diagnostics.FileVersionInfo]::GetVersionInfo($image)).OriginalFilename -replace "[.]exe$", ""',
+        '      if ((Get-Item -LiteralPath $image -ErrorAction SilentlyContinue).Length -eq 26645504 -and',
+        '          (Get-FileHash -LiteralPath $image -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash -eq',
+        '          "07EE3CDCC213AD32D77B9B8420ECD9F68546C7C1F04203A9DCAE4535E5A96912") { "vodka" }',
+        '    } catch [System.IO.IOException] {} catch [System.UnauthorizedAccessException] {}',
+        '  }',
+        '}',
+    ].join('\n');
     const list = spawnSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
-        'Get-Process -ErrorAction Stop | ForEach-Object { $_.ProcessName; if ($_.Path) { ([Diagnostics.FileVersionInfo]::GetVersionInfo($_.Path)).OriginalFilename -replace "[.]exe$", "" } }'], {encoding: 'utf8', windowsHide: true});
+        identify], {encoding: 'utf8', windowsHide: true});
     assert(list.status === 0, 'Unable to check running programs.');
     const active = list.stdout.split(/\r?\n/).map(name => name.trim()).filter(name =>
         /^(?:larp(?!gpufixer$)\S*|vodka\S*|game_scarlett\S*|SpotifySpatialAudio|SpotifyRadioMetadata)$/i.test(name));
-    assert(!active.length, 'Setup stopped before making changes. Close LARP and wait for the Spotify Radio helpers to exit. ' +
+    assert(!active.length, 'Setup stopped before making changes. Close the game runner and wait for the Spotify Radio helpers to exit. ' +
         'Keep Spotify desktop open for the audio command. Running: ' + [...new Set(active)].join(', ') + '.');
 }
 
