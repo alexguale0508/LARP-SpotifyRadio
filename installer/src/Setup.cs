@@ -148,13 +148,64 @@ sealed class Layout
     public Dictionary<string, LoaderStatus> loaders { get; set; }
 }
 
+sealed class InstallerButton : Button
+{
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (Enabled) {
+            base.OnPaint(e);
+            return;
+        }
+
+        using (var fill = new SolidBrush(Setup.Card)) e.Graphics.FillRectangle(fill, ClientRectangle);
+        ControlPaint.DrawBorder(e.Graphics, ClientRectangle, Setup.Border, ButtonBorderStyle.Solid);
+        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Setup.DisabledText,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+            (UseMnemonic ? TextFormatFlags.HidePrefix : TextFormatFlags.NoPrefix));
+    }
+}
+
+sealed class LoaderRadioButton : RadioButton
+{
+    static readonly Color Selected = Color.FromArgb(0x1d, 0xb9, 0x54);
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var scale = e.Graphics.DpiX / 96f;
+        var diameter = 12 * scale;
+        var ring = new RectangleF(scale, (ClientSize.Height - diameter) / 2f, diameter, diameter);
+        var color = !Enabled ? Setup.DisabledText : Checked ? Selected : Setup.Muted;
+        var graphicsState = e.Graphics.Save();
+        try {
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (var pen = new Pen(color, scale)) e.Graphics.DrawEllipse(pen, ring);
+            if (Checked) {
+                ring.Inflate(-3 * scale, -3 * scale);
+                using (var brush = new SolidBrush(color)) e.Graphics.FillEllipse(brush, ring);
+            }
+        } finally {
+            e.Graphics.Restore(graphicsState);
+        }
+
+        var text = ClientRectangle;
+        text.X = (int)Math.Round(18 * scale);
+        text.Width = Math.Max(0, text.Width - text.X);
+        var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+        if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;
+        else if (!ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
+        TextRenderer.DrawText(e.Graphics, Text, Font, text, Enabled ? ForeColor : Setup.DisabledText, flags);
+        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, text, ForeColor, BackColor);
+    }
+}
+
 sealed class Setup : Form
 {
     static readonly Color Background = Color.FromArgb(18, 18, 18);
-    static readonly Color Card = Color.FromArgb(29, 29, 29);
-    static readonly Color Border = Color.FromArgb(58, 58, 58);
+    internal static readonly Color Card = Color.FromArgb(29, 29, 29);
+    internal static readonly Color Border = Color.FromArgb(58, 58, 58);
     static readonly Color Foreground = Color.FromArgb(246, 246, 246);
-    static readonly Color Muted = Color.FromArgb(178, 178, 178);
+    internal static readonly Color DisabledText = Color.FromArgb(0x85, 0x85, 0x85);
+    internal static readonly Color Muted = Color.FromArgb(178, 178, 178);
     static readonly Color Green = Color.FromArgb(30, 215, 96);
     static readonly Color Warning = Color.FromArgb(255, 189, 133);
     readonly Engine engine = new Engine();
@@ -162,11 +213,11 @@ sealed class Setup : Form
     readonly TextBox root = new TextBox(), game = new TextBox(), details = new TextBox();
     readonly Label subtitle = new Label(), rootLabel = new Label(), gameLabel = new Label(),
         state = new Label(), audioTitle = new Label(), audioGuide = new Label(), status = new Label();
-    readonly Button browse = new Button(), browseGame = new Button(), detect = new Button(),
-        install = new Button(), update = new Button(), uninstall = new Button(),
-        mixer = new Button(), confirm = new Button(), verify = new Button(), setupAudio = new Button(),
-        diagnose = new Button();
-    readonly RadioButton loaderAuto = new RadioButton(), loaderVice = new RadioButton(), loaderVise = new RadioButton();
+    readonly Button browse = new InstallerButton(), browseGame = new InstallerButton(), detect = new InstallerButton(),
+        install = new InstallerButton(), update = new InstallerButton(), uninstall = new InstallerButton(),
+        mixer = new InstallerButton(), confirm = new InstallerButton(), verify = new InstallerButton(), setupAudio = new InstallerButton(),
+        diagnose = new InstallerButton();
+    readonly RadioButton loaderAuto = new LoaderRadioButton(), loaderVice = new LoaderRadioButton(), loaderVise = new LoaderRadioButton();
     readonly Label loaderTitle = new Label(), loaderDetails = new Label(), loaderNotice = new Label();
     readonly ProgressBar progress = new ProgressBar();
     readonly LinkLabel legal = new LinkLabel();
@@ -379,7 +430,7 @@ sealed class Setup : Form
         subtitle.Text = T("Installer  ·  v2.0.0-rc.1", "Instalador  ·  v2.0.0-rc.1");
         rootLabel.Text = T("Runner folder", "Carpeta del runner");
         root.AccessibleName = rootLabel.Text;
-        gameLabel.Text = T("Game folder  ·  optional if LARP already knows it", "Carpeta del juego  ·  opcional si LARP ya la conoce");
+        gameLabel.Text = T("Game folder  ·  optional if the runner already knows it", "Carpeta del juego  ·  opcional si el runner ya la conoce");
         game.AccessibleName = gameLabel.Text;
         browse.Text = browseGame.Text = T("Browse…", "Examinar…");
         detect.Text = T("Detect", "Detectar");
@@ -392,8 +443,8 @@ sealed class Setup : Form
         loaderVise.Text = "VISE";
         audioTitle.Text = T("Spotify audio", "Audio de Spotify");
         audioGuide.Text = T(
-            "Close LARP and play Spotify on This computer. Check your outputs, then use the mixer to move only Spotify to a physically silent alternative. Keep LARP on your usual output. Confirm and listen to the short test before opening LARP.",
-            "Cierra LARP y reproduce Spotify en Este equipo. Revisa tus salidas y usa el mezclador para asignar solo Spotify a una alternativa que no se oiga físicamente. Deja LARP en su salida habitual. Confirma y escucha la prueba breve antes de abrir LARP.");
+            "Close the runner and play Spotify on This computer. Check your outputs, then use the mixer to move only Spotify to a physically silent alternative. Keep the runner on your usual output. Confirm and listen to the short test before opening the runner.",
+            "Cierra el runner y reproduce Spotify en Este equipo. Revisa tus salidas y usa el mezclador para asignar solo Spotify a una alternativa que no se oiga físicamente. Deja el runner en su salida habitual. Confirma y escucha la prueba breve antes de abrir el runner.");
         setupAudio.Text = T("Set up audio", "Configurar audio");
         mixer.Text = T("Open volume mixer", "Abrir mezclador");
         confirm.Text = T("Confirm and test", "Confirmar y probar");
@@ -401,7 +452,7 @@ sealed class Setup : Form
         diagnose.Text = T("Diagnostics", "Diagnosticar");
         legal.Text = T("Licenses", "Licencias");
         status.Text = layout == null
-            ? T("Choose your LARP folder to begin.", "Elige la carpeta de LARP para comenzar.")
+            ? T("Choose your runner folder to begin.", "Elige la carpeta del runner para comenzar.")
             : T("Installation detected.", "Instalación detectada.");
         UpdateButtons();
     }
@@ -470,7 +521,7 @@ sealed class Setup : Form
         setupAudio.Enabled = diagnose.Enabled = ready;
         foreach (var button in new[]{install, update}) {
             button.BackColor = button.Enabled ? Green : Card;
-            button.ForeColor = button.Enabled ? Background : Muted;
+            button.ForeColor = button.Enabled ? Background : DisabledText;
             button.FlatAppearance.BorderColor = button.Enabled ? Green : Border;
         }
         if (layout == null) {
@@ -581,7 +632,7 @@ sealed class Setup : Form
     async Task Detect()
     {
         if (busy) return;
-        Begin(T("Looking for LARP…", "Buscando LARP…"));
+        Begin(T("Looking for runners…", "Buscando runners…"));
         try {
             var found = await Task.Run((Func<string[]>)FindInstallations);
             if (found.Length == 1) SetRoot(found[0]);
@@ -589,7 +640,7 @@ sealed class Setup : Form
                 string chosen = ChooseInstallation(found);
                 if (chosen != null) SetRoot(chosen);
             } else {
-                status.Text = T("LARP was not detected. Select its folder using Browse.", "No se detectó LARP. Selecciona su carpeta con Examinar.");
+                status.Text = T("No runner was detected. Select its folder using Browse.", "No se detectó ningún runner. Selecciona su carpeta con Examinar.");
                 return;
             }
             await LoadLayout();
@@ -605,7 +656,7 @@ sealed class Setup : Form
             var list = new ListBox {Dock = DockStyle.Fill, BackColor = Card, ForeColor = Foreground};
             list.Items.AddRange(found);
             list.SelectedIndex = 0;
-            var accept = new Button {Text = T("Select", "Elegir"), DialogResult = DialogResult.OK, Dock = DockStyle.Bottom};
+            var accept = new InstallerButton {Text = T("Select", "Elegir"), DialogResult = DialogResult.OK, Dock = DockStyle.Bottom};
             Style(accept, true);
             dialog.Controls.Add(list);
             dialog.Controls.Add(accept);
@@ -651,7 +702,7 @@ sealed class Setup : Form
         if (busy) return;
         var selected = FindRoot(root.Text.Trim());
         if (selected == null) {
-            if (showInvalid) ShowError(new InvalidOperationException("LARP executable was not found."));
+            if (showInvalid) ShowError(new InvalidOperationException("Runner executable was not found."));
             return;
         }
         Begin(T("Checking the installation…", "Comprobando la instalación…"));
@@ -663,7 +714,7 @@ sealed class Setup : Form
     async Task LoadLayout(bool report = true)
     {
         string selected = FindRoot(root.Text.Trim());
-        if (selected == null) throw new InvalidOperationException("LARP executable was not found.");
+        if (selected == null) throw new InvalidOperationException("Runner executable was not found.");
         string result = await Task.Run(() => engine.Run("status", selected, null, stage => {}));
         layout = new JavaScriptSerializer().Deserialize<Layout>(result);
         changing = true;
@@ -705,7 +756,7 @@ sealed class Setup : Form
             details.Text = result;
             await LoadLayout(false);
             switch (action) {
-                case "install": status.Text = T("Installed. Configure Spotify audio before opening LARP.", "Instalado. Configura el audio de Spotify antes de abrir LARP."); break;
+                case "install": status.Text = T("Installed. Configure Spotify audio before opening the runner.", "Instalado. Configura el audio de Spotify antes de abrir el runner."); break;
                 case "recover": status.Text = T("Recovery complete.", "Recuperación completada."); break;
                 case "update": status.Text = migrated ? T("Loader changed. Your configuration was preserved.", "Se cambió el cargador y se conservó tu configuración.") :
                     T("Updated. Your configuration was preserved.", "Actualizado. Se conservó tu configuración."); break;
@@ -718,7 +769,7 @@ sealed class Setup : Form
                         verify.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
                     if (lastPreview != null) lastPreview["heard"] = heard;
                     status.ForeColor = heard ? Green : Warning;
-                    status.Text = heard ? T("Audio test passed. You can open LARP.", "Prueba de audio superada. Ya puedes abrir LARP.")
+                    status.Text = heard ? T("Audio test passed. You can open the runner.", "Prueba de audio superada. Ya puedes abrir el runner.")
                                         : T("Check headphone or speaker volume and repeat the test.", "Revisa el volumen de tus auriculares o altavoces y repite la prueba.");
                     break;
             }
@@ -850,7 +901,7 @@ sealed class Setup : Form
         else if (message.Contains("Unsupported") || message.Contains("Original backup") || message.Contains("resource"))
             status.Text = T("The game resources or backups did not pass verification. See details.", "Los recursos del juego o sus respaldos no pasaron la verificación. Revisa los detalles.");
         else if (message.Contains("ViceHook.dll")) status.Text = T("ViceHook is missing from the selected mods folder.", "Falta ViceHook en la carpeta de mods seleccionada.");
-        else if (message.Contains("LARP executable")) status.Text = T("Select the LARP root containing larp.exe or bin.", "Selecciona la raíz de LARP que contiene larp.exe o bin.");
+        else if (message.Contains("Runner executable")) status.Text = T("Select the runner folder or its bin folder.", "Selecciona la carpeta del runner o su carpeta bin.");
         else if (message.Contains("game-dir.txt")) status.Text = T("Select the game folder and try again.", "Selecciona la carpeta del juego y vuelve a intentar.");
         else status.Text = T("The operation could not finish. See details below.", "La operación no se completó. Consulta los detalles.");
     }
