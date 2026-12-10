@@ -1,19 +1,27 @@
 param(
-    [string]$Release = "$PSScriptRoot/../vendor/SpotifyRadio-v1.1.2-pre-release.zip",
     [string]$StableSource = "$PSScriptRoot/..",
     [string]$Node = (Get-Command node.exe).Source,
-    [string]$TestTempRoot = [IO.Path]::GetTempPath()
+    [string]$TestTempRoot = $PSScriptRoot
 )
 $ErrorActionPreference = 'Stop'
-if ((Get-FileHash -LiteralPath $Release).Hash -ne '324bdecf75f6913c09f0974da6044a2d3d7ceffc89298a1519f6ec889afa553b') {
-    throw 'Base archive does not match the verified Spotify Radio v1.1.2 release.'
-}
 $record = (Get-Content -LiteralPath "$PSScriptRoot/third-party/Node-runtime.txt" -Raw).Trim() -split ' '
 if ((Get-FileHash -LiteralPath $Node).Hash -ne $record[1]) { throw 'Node binary does not match the verified runtime.' }
 $build = Join-Path $PSScriptRoot ('build-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $build 'payload'
 $null = New-Item -ItemType Directory -Path "$payload/engine","$PSScriptRoot/dist" -Force
-Expand-Archive -LiteralPath $Release -DestinationPath "$payload/engine"
+$sourceRoot = (Resolve-Path -LiteralPath $StableSource).Path
+Push-Location $sourceRoot
+try {
+    & cmd.exe /d /c build.cmd
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build Spotify Radio.' }
+} finally { Pop-Location }
+foreach ($item in 'Install.mjs','README.txt','INSTALL.txt','LICENSE','assets','tools') {
+    Copy-Item -LiteralPath (Join-Path $sourceRoot $item) -Destination "$payload/engine" -Recurse
+}
+$null = New-Item -ItemType Directory -Path "$payload/engine/mods"
+foreach ($item in 'zSpotifyRadioTrial.dll','SpotifySpatialAudio.exe','SpotifyRadioMetadata.exe','SpotifyRadio.ini') {
+    Copy-Item -LiteralPath (Join-Path $sourceRoot "build/mods/$item") -Destination "$payload/engine/mods"
+}
 Copy-Item -LiteralPath $Node -Destination "$payload/node.exe"
 Copy-Item -LiteralPath "$PSScriptRoot/third-party/NODE-LICENSE.txt" -Destination "$payload/NODE-LICENSE.txt"
 Copy-Item -LiteralPath "$PSScriptRoot/src/audio-setup.mjs" -Destination "$payload/engine/audio-setup.mjs"
@@ -72,7 +80,7 @@ Replace-Exact "        const held = fs.mkdtempSync(" "        console.log('@stag
 $zip = "$build/payload.zip"
 Compress-Archive -Path "$payload/*" -DestinationPath $zip
 $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-$exe = [IO.Path]::Combine($PSScriptRoot, 'dist', 'SpotifyRadioSetup-experimental.exe')
+$exe = [IO.Path]::Combine($PSScriptRoot, 'dist', 'SpotifyRadioSetup.exe')
 $zip = (Resolve-Path -LiteralPath $zip).Path
 $source = (Resolve-Path -LiteralPath "$PSScriptRoot/src/Setup.cs").Path
 $manifest = (Resolve-Path -LiteralPath "$PSScriptRoot/src/Setup.manifest").Path

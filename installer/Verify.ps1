@@ -12,7 +12,7 @@ foreach ($name in $paths) {
 }
 function Digest($file) { (Get-FileHash -LiteralPath $file).Hash }
 $original = $paths | ForEach-Object { Digest (Join-Path $game $_) }
-$exe = Join-Path $PSScriptRoot 'dist/SpotifyRadioSetup-experimental.exe'
+$exe = Join-Path $PSScriptRoot 'dist/SpotifyRadioSetup.exe'
 $assembly = [Reflection.Assembly]::LoadFrom($exe)
 $driver = [Activator]::CreateInstance($assembly.GetType('Engine'), $true)
 $processSource = Join-Path $work 'ProcessFixture.cs'
@@ -30,7 +30,7 @@ $originalPath = $env:PATH
 try {
     $env:TEMP = $temp
     $env:TMP = $temp
-    $env:PATH = "$env:SystemRootSystem32"
+    $env:PATH = "$env:SystemRoot\System32"
     foreach ($kind in 'root','bin') {
         $root = Join-Path $work "LARP $kind é"
         $mods = if ($kind -eq 'bin') { "$root/bin/mods" } else { "$root/mods" }
