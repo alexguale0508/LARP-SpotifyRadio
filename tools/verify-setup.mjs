@@ -80,10 +80,10 @@ async function recur(root) {
     };
     else fs.renameSync = (from, to) => {
         rename(from, to);
-        if (to.endsWith('.spotify-radio-original')) process.exit(80);
+        if (phase==='restore' ? from.endsWith('.spotify-radio-original') : to.endsWith('.spotify-radio-original')) process.exit(80);
     };
     await withLock(fixture.vice, () => withLock(fixture.game,
-        () => runSetup('install', installationLayout(fixture.vice), fixture.game, options)));
+        () => runSetup(phase==='restore'?'uninstall':'install', installationLayout(fixture.vice), fixture.game, options)));
 }
 
 if (process.argv[2] === '--interrupt') await recur(process.argv[3]);
@@ -91,14 +91,19 @@ else {
     const root = fs.mkdtempSync(path.join(fixtures, 'setup-test-'));
     try {
         await test(await create(path.join(root, 'lifecycle')));
-        for (const phase of ['prepare', 'move']) {
+        for (const phase of ['prepare', 'move', 'restore']) {
             const fixture = await create(path.join(root, phase));
+            const options = await settings(fixture);
+            if (phase==='restore') await runSetup('install', installationLayout(fixture.vice), fixture.game, options);
             const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--interrupt', fixture.root, phase], {encoding: 'utf8'});
             assert.equal(child.status, 80, child.stderr);
             await withLock(fixture.vice, () => withLock(fixture.game,
                 async () => assert.equal(await SetupTransaction.recover(fixture.vice, fixture.game), true)));
             assert.equal(Boolean(installationLayout(fixture.vice).manifest), phase === 'move');
             assert(!fs.existsSync(path.join(fixture.game, 'SpotifyRadio-game-transaction.json')));
+            if (phase==='restore') {
+                for (const [name, sha] of options.resourceList) assert.equal(await digest(path.join(fixture.game, name)), sha);
+            }
         }
         console.log('Installer fixtures passed: shared install, update, uninstall, original hashes, foreign edits, interruption and recovery.');
     } finally { fs.rmSync(root, {recursive: true, force: true}); }
