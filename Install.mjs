@@ -66,7 +66,7 @@ const nameFor = loader => loader === 'vise' ? visePlugin : plugin;
 function installations(root) {
     const bin = path.join(root, 'bin');
     const vice = [path.join(root, 'mods'), path.join(bin, 'mods')];
-    const vise = [path.join(bin, 'vise'), path.join(root, 'vise')];
+    const vise = [path.join(bin, 'vise'), path.join(root, 'vise'), bin, root];
     const choice = vice.find(folder => exists(path.join(folder, 'ViceHook.dll')));
     const viseDirectory = vise.find(folder => exists(path.join(folder, 'vise_core.dll')));
     return {vice, choice, viseDirectory,
@@ -79,7 +79,7 @@ export function installationLayout(argument) {
     const root = base === 'bin' ? path.dirname(selected) : selected;
     const options = installations(root);
     const journals = ['', 'bin'].map(folder => path.join(root, folder, 'SpotifyRadio-install.json'));
-    const found = journals.filter(exists);
+    const found = [...new Set(journals)].filter(exists);
     assert(found.length <= 1, 'Multiple Spotify Radio installation manifests found.');
     const journal = found[0] ?? journals[0];
     const manifest = found.length ? readJson(journal) : null;
