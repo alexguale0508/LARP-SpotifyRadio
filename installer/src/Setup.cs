@@ -148,6 +148,22 @@ sealed class Layout
     public Dictionary<string, LoaderStatus> loaders { get; set; }
 }
 
+static class InstallerText
+{
+    internal static void Draw(Graphics graphics, string text, Font font, Rectangle bounds, Color color,
+                              StringAlignment alignment, System.Drawing.Text.HotkeyPrefix mnemonic)
+    {
+        using (var brush = new SolidBrush(color))
+        using (var format = new StringFormat {
+            Alignment = alignment,
+            LineAlignment = StringAlignment.Center,
+            FormatFlags = StringFormatFlags.NoWrap,
+            Trimming = StringTrimming.EllipsisCharacter,
+            HotkeyPrefix = mnemonic
+        }) graphics.DrawString(text, font, brush, bounds, format);
+    }
+}
+
 sealed class InstallerButton : Button
 {
     protected override void OnPaint(PaintEventArgs e)
@@ -159,42 +175,8 @@ sealed class InstallerButton : Button
 
         using (var fill = new SolidBrush(Setup.Card)) e.Graphics.FillRectangle(fill, ClientRectangle);
         ControlPaint.DrawBorder(e.Graphics, ClientRectangle, Setup.Border, ButtonBorderStyle.Solid);
-        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, Setup.DisabledText,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
-            (UseMnemonic ? TextFormatFlags.HidePrefix : TextFormatFlags.NoPrefix));
-    }
-}
-
-sealed class LoaderRadioButton : RadioButton
-{
-    static readonly Color Selected = Color.FromArgb(0x1d, 0xb9, 0x54);
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        var scale = e.Graphics.DpiX / 96f;
-        var diameter = 12 * scale;
-        var ring = new RectangleF(scale, (ClientSize.Height - diameter) / 2f, diameter, diameter);
-        var color = !Enabled ? Setup.DisabledText : Checked ? Selected : Setup.Muted;
-        var graphicsState = e.Graphics.Save();
-        try {
-            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            using (var pen = new Pen(color, scale)) e.Graphics.DrawEllipse(pen, ring);
-            if (Checked) {
-                ring.Inflate(-3 * scale, -3 * scale);
-                using (var brush = new SolidBrush(color)) e.Graphics.FillEllipse(brush, ring);
-            }
-        } finally {
-            e.Graphics.Restore(graphicsState);
-        }
-
-        var text = ClientRectangle;
-        text.X = (int)Math.Round(18 * scale);
-        text.Width = Math.Max(0, text.Width - text.X);
-        var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
-        if (!UseMnemonic) flags |= TextFormatFlags.NoPrefix;
-        else if (!ShowKeyboardCues) flags |= TextFormatFlags.HidePrefix;
-        TextRenderer.DrawText(e.Graphics, Text, Font, text, Enabled ? ForeColor : Setup.DisabledText, flags);
-        if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(e.Graphics, text, ForeColor, BackColor);
+        InstallerText.Draw(e.Graphics, Text, Font, ClientRectangle, Setup.DisabledText, StringAlignment.Center,
+            UseMnemonic ? System.Drawing.Text.HotkeyPrefix.Hide : System.Drawing.Text.HotkeyPrefix.None);
     }
 }
 
@@ -217,11 +199,13 @@ sealed class Setup : Form
         install = new InstallerButton(), update = new InstallerButton(), uninstall = new InstallerButton(),
         mixer = new InstallerButton(), confirm = new InstallerButton(), verify = new InstallerButton(), setupAudio = new InstallerButton(),
         diagnose = new InstallerButton();
-    readonly RadioButton loaderAuto = new LoaderRadioButton(), loaderVice = new LoaderRadioButton(), loaderVise = new LoaderRadioButton();
+    readonly RadioButton loaderAuto = new RadioButton(), loaderVice = new RadioButton(), loaderVise = new RadioButton();
+    readonly Label loaderAutoText = new Label(), loaderViceText = new Label(), loaderViseText = new Label();
     readonly Label loaderTitle = new Label(), loaderDetails = new Label(), loaderNotice = new Label();
     readonly ProgressBar progress = new ProgressBar();
     readonly LinkLabel legal = new LinkLabel();
     readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer();
+    readonly float pixelScale;
     Layout layout;
     bool busy, changing, spanish, manualGame;
     Dictionary<string, object> lastPreview;
@@ -232,9 +216,18 @@ sealed class Setup : Form
     {
         Text = "Spotify Radio Setup";
         StartPosition = FormStartPosition.CenterScreen;
-        AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(840, 795);
-        MinimumSize = new Size(760, 740);
+        SuspendLayout();
+        AutoScaleMode = AutoScaleMode.None;
+        using (var graphics = Graphics.FromHwnd(IntPtr.Zero)) pixelScale = graphics.DpiX / 96f;
+        // These table rows are defined in code, so scale their fixed measurements once.
+        var area = Screen.PrimaryScreen.WorkingArea;
+        var clientHeight = Math.Min(Pixels(795), area.Height - (Height - ClientSize.Height));
+        ClientSize = new Size(Pixels(840), clientHeight);
+        MinimumSize = new Size(Pixels(760), Math.Min(Pixels(740), area.Height));
+        if (clientHeight < Pixels(740)) {
+            AutoScroll = true;
+            AutoScrollMinSize = new Size(0, Pixels(740));
+        }
         BackColor = Background;
         ForeColor = Foreground;
         Font = new Font("Segoe UI", 10);
@@ -258,6 +251,14 @@ sealed class Setup : Form
             }
         };
         FormClosed += (sender, e) => engine.Dispose();
+        ResumeLayout(true);
+    }
+
+    int Pixels(int value) { return (int)Math.Round(value * pixelScale); }
+
+    Padding Spacing(int left, int top, int right, int bottom)
+    {
+        return new Padding(Pixels(left), Pixels(top), Pixels(right), Pixels(bottom));
     }
 
     Label Caption(Label label, string text, float size, Color color)
@@ -273,9 +274,9 @@ sealed class Setup : Form
     void Style(Button button, bool primary)
     {
         button.AutoSize = true;
-        button.Padding = new Padding(10, 1, 10, 1);
-        button.Height = 36;
-        button.Margin = new Padding(0, 5, 8, 4);
+        button.Padding = Spacing(10, 1, 10, 1);
+        button.Height = Pixels(36);
+        button.Margin = Spacing(0, 5, 8, 4);
         button.FlatStyle = FlatStyle.Flat;
         button.FlatAppearance.BorderColor = primary ? Green : Border;
         button.BackColor = primary ? Green : Card;
@@ -287,7 +288,7 @@ sealed class Setup : Form
     void Field(TextBox box)
     {
         box.Dock = DockStyle.Fill;
-        box.Margin = new Padding(0, 8, 10, 0);
+        box.Margin = Spacing(0, 8, 10, 0);
         box.BackColor = Card;
         box.ForeColor = Foreground;
         box.BorderStyle = BorderStyle.FixedSingle;
@@ -305,28 +306,28 @@ sealed class Setup : Form
         return row;
     }
 
-    static void Add(TableLayoutPanel panel, Control control, int height)
+    void Add(TableLayoutPanel panel, Control control, int height)
     {
         int row = panel.RowCount++;
-        panel.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, height));
+        panel.RowStyles.Add(height == 0 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.Absolute, Pixels(height)));
         panel.Controls.Add(control, 0, row);
     }
 
     void BuildInterface()
     {
         var body = Table(1);
-        body.Padding = new Padding(30, 22, 30, 20);
+        body.Padding = Spacing(30, 22, 30, 20);
         Controls.Add(body);
         var header = Table(2);
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 132));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Pixels(132)));
         var title = Caption(new Label(), "Spotify Radio", 30, Foreground);
         title.Font = new Font("Segoe UI Semibold", 30);
         header.Controls.Add(title, 0, 0);
         language.DropDownStyle = ComboBoxStyle.DropDownList;
         language.Items.AddRange(new object[]{"English", "Español"});
         language.Dock = DockStyle.Top;
-        language.Margin = new Padding(0, 12, 0, 0);
+        language.Margin = Spacing(0, 12, 0, 0);
         language.BackColor = Card;
         language.ForeColor = Foreground;
         language.DrawMode = DrawMode.OwnerDrawFixed;
@@ -365,20 +366,20 @@ sealed class Setup : Form
         Add(body, gameRow, 42);
         Add(body, Caption(state, "", 10, Muted), 26);
         Add(body, Caption(loaderTitle, "", 10, Foreground), 22);
-        foreach (var option in new[]{loaderAuto, loaderVice, loaderVise}) {
-            option.AutoSize = true;
-            option.ForeColor = Foreground;
-            option.Margin = new Padding(0, 4, 18, 3);
-            option.CheckedChanged += (sender, e) => UpdateButtons();
-        }
-        Add(body, Row(loaderAuto, loaderVice, loaderVise), 27);
+        // Keep native radios in a single group and paint captions as ordinary labels.
+        var loaderRow = Row(loaderAuto, loaderAutoText, loaderVice, loaderViceText, loaderVise, loaderViseText);
+        loaderRow.BackColor = Background;
+        StyleLoaderOption(loaderAuto, loaderAutoText);
+        StyleLoaderOption(loaderVice, loaderViceText);
+        StyleLoaderOption(loaderVise, loaderViseText);
+        Add(body, loaderRow, 27);
         Add(body, Caption(loaderDetails, "", 9, Muted), 38);
         Add(body, Caption(loaderNotice, "", 9, Warning), 25);
         ResetLoader();
         Add(body, Row(install, update, uninstall), 45);
 
         var audio = Table(1);
-        audio.Padding = new Padding(15, 7, 15, 8);
+        audio.Padding = Spacing(15, 7, 15, 8);
         audio.BackColor = Card;
         Add(audio, Caption(audioTitle, "", 12, Foreground), 32);
         Add(audio, Caption(audioGuide, "", 10, Muted), 71);
@@ -388,7 +389,7 @@ sealed class Setup : Form
         Add(body, Caption(status, "", 10, Green), 38);
         progress.Dock = DockStyle.Fill;
         progress.Visible = false;
-        progress.Margin = new Padding(0, 3, 0, 4);
+        progress.Margin = Spacing(0, 3, 0, 4);
         Add(body, progress, 12);
         details.ReadOnly = true;
         details.Multiline = true;
@@ -397,7 +398,7 @@ sealed class Setup : Form
         Field(details);
         details.ForeColor = Muted;
         Add(body, details, 0);
-        legal.Margin = new Padding(0, 6, 0, 0);
+        legal.Margin = Spacing(0, 6, 0, 0);
         legal.Dock = DockStyle.Fill;
         legal.LinkColor = Muted;
         legal.ActiveLinkColor = Green;
@@ -438,9 +439,6 @@ sealed class Setup : Form
         update.Text = layout != null && layout.pending ? T("Recover", "Recuperar") : T("Update", "Actualizar");
         uninstall.Text = T("Uninstall", "Desinstalar");
         loaderTitle.Text = T("Mod loader", "Cargador de mods");
-        loaderAuto.Text = T("Automatic detection", "Detección automática");
-        loaderVice.Text = "ViceHook";
-        loaderVise.Text = "VISE";
         audioTitle.Text = T("Spotify audio", "Audio de Spotify");
         audioGuide.Text = T(
             "Close the runner and play Spotify on This computer. Check your outputs, then use the mixer to move only Spotify to a physically silent alternative. Keep the runner on your usual output. Confirm and listen to the short test before opening the runner.",
@@ -455,6 +453,27 @@ sealed class Setup : Form
             ? T("Choose your runner folder to begin.", "Elige la carpeta del runner para comenzar.")
             : T("Installation detected.", "Instalación detectada.");
         UpdateButtons();
+    }
+
+    void StyleLoaderOption(RadioButton option, Label caption)
+    {
+        option.AutoSize = false;
+        option.Size = new Size(Pixels(17), Pixels(21));
+        option.Margin = Spacing(0, 2, 0, 0);
+        option.BackColor = Background;
+        caption.AutoSize = true;
+        caption.Margin = Spacing(0, 5, 18, 0);
+        caption.BackColor = Background;
+        caption.Click += (sender, e) => { if (option.Enabled) option.PerformClick(); };
+        option.CheckedChanged += (sender, e) => UpdateButtons();
+    }
+
+    void UpdateLoaderCaption(RadioButton option, Label caption, string value)
+    {
+        option.AccessibleName = value;
+        caption.Text = value;
+        caption.ForeColor = !option.Enabled ? DisabledText :
+            option.Checked ? Color.FromArgb(0x1d, 0xb9, 0x54) : Foreground;
     }
 
     void ResetLoader() { loaderAuto.Checked = true; }
@@ -512,6 +531,9 @@ sealed class Setup : Form
         loaderVise.Enabled = canSelect && layout.vise && (!layout.installed || layout.loader != "vise" || layout.installedLoaderAvailable);
         loaderAuto.Enabled = canSelect && layout.viceHook != layout.vise &&
             (!layout.installed || ((layout.loader == "vise") == layout.vise && layout.installedLoaderAvailable));
+        UpdateLoaderCaption(loaderAuto, loaderAutoText, T("Automatic detection", "Detección automática"));
+        UpdateLoaderCaption(loaderVice, loaderViceText, "ViceHook");
+        UpdateLoaderCaption(loaderVise, loaderViseText, "VISE");
         install.Enabled = canSelect && !layout.installed && selected != null;
         update.Enabled = ready && (layout.pending || (layout.installed && selected != null));
         update.Text = ready && layout.pending ? T("Recover", "Recuperar") :
@@ -651,7 +673,7 @@ sealed class Setup : Form
     string ChooseInstallation(string[] found)
     {
         using (var dialog = new Form { Text = rootLabel.Text, StartPosition = FormStartPosition.CenterParent,
-                ClientSize = new Size(620, 200), BackColor = Background, ForeColor = Foreground, Font = Font,
+                ClientSize = new Size(Pixels(620), Pixels(200)), BackColor = Background, ForeColor = Foreground, Font = Font,
                 MinimizeBox = false, MaximizeBox = false, FormBorderStyle = FormBorderStyle.FixedDialog }) {
             var list = new ListBox {Dock = DockStyle.Fill, BackColor = Card, ForeColor = Foreground};
             list.Items.AddRange(found);
@@ -668,7 +690,7 @@ sealed class Setup : Form
     void ShowLicenses()
     {
         using (var dialog = new Form {Text = legal.Text, StartPosition = FormStartPosition.CenterParent,
-                ClientSize = new Size(640, 460), BackColor = Card, ForeColor = Foreground,
+                ClientSize = new Size(Pixels(640), Pixels(460)), BackColor = Card, ForeColor = Foreground,
                 MinimizeBox = false, MaximizeBox = false}) {
             var text = new TextBox {Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical};
             Field(text);
