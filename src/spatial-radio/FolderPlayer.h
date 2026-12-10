@@ -35,6 +35,17 @@ namespace folder_radio {
 
 using Microsoft::WRL::ComPtr;
 
+inline std::wstring absoluteFolder(const std::wstring& path) {
+    if (path.empty()) return {};
+    const DWORD needed = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (!needed || needed > 32768) return {};
+    std::wstring full(needed, L'\0');
+    const DWORD length = GetFullPathNameW(path.c_str(), needed, full.data(), nullptr);
+    if (!length || length >= needed) return {};
+    full.resize(length);
+    return full;
+}
+
 inline std::wstring lowered(std::wstring s) {
     for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
     return s;
@@ -158,8 +169,9 @@ public:
     // Folder and options; safe to call again when the INI changes (the playlist is rebuilt).
     void configure(const std::wstring& folder, bool shuffle, bool subfolders) {
         std::lock_guard<std::mutex> g(m_);
-        if (folder == folder_ && shuffle == shuffle_ && subfolders == subfolders_ && started_) return;
-        folder_ = folder; shuffle_ = shuffle; subfolders_ = subfolders;
+        const auto full = absoluteFolder(folder);
+        if (full == folder_ && shuffle == shuffle_ && subfolders == subfolders_ && started_) return;
+        folder_ = full; shuffle_ = shuffle; subfolders_ = subfolders;
         dirty_ = true;
         jump_ = 0; hasJump_ = true;  // new folder: start over with its first track
     }
