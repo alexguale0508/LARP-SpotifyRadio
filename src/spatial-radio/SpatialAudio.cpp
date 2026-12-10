@@ -224,8 +224,8 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const Radio
     if (!routing.releaseIfDifferent(endpoints.sink)) return 3;
     if (endpoints.output.empty() || endpoints.sink.empty()) {
         if (previousStatus != 3)
-            std::printf("Spatial Spotify disabled: no verified silent output. If Spotify is assigned to a separate "
-                        "physically silent output, close LARP and run the audio setup step in README.txt.\n");
+            std::printf("Spatial Spotify disabled: no verified silent output (%s). Close the runner and verify the "
+                        "alternate output in the installer.\n", endpoints.sinkProblem);
         previousStatus = 3;
         return 3;
     }

@@ -10,6 +10,7 @@ public:
         std::wstring output;
         std::wstring sink;
         std::wstring observedAlternative;
+        const char* sinkProblem = "no separate muted output was found";
         DWORD targetProcess = 0;
         DWORD otherProcess = 0;
         bool sessionsComplete = false;
@@ -100,6 +101,7 @@ public:
         if (FAILED(devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) ||
             FAILED(collection->GetCount(&count))) return state;
         state.renderDevices = count;
+        if (!manualSink_.empty()) state.sinkProblem = "the configured output is inactive or missing";
 
         std::wstring firstSafe;
         std::vector<std::pair<std::wstring, DWORD>> sessions;
@@ -115,9 +117,14 @@ public:
             }
             const bool alternative = id != state.output &&
                 std::find(defaults.begin(), defaults.end(), id) == defaults.end();
-            const bool trusted = alternative &&
-                (manualSink_.empty() || id == manualSink_) &&
-                (muted(*device.Get()) || (!manualSink_.empty() && allowUnmuted_));
+            const bool configured = !manualSink_.empty() && id == manualSink_;
+            const bool trusted = alternative && (manualSink_.empty() || configured) &&
+                (muted(*device.Get()) || (configured && allowUnmuted_));
+            if (configured && !trusted) {
+                state.sinkProblem = alternative ? "the configured output is unmuted and has not been confirmed" :
+                    id == state.output ? "the configured silent output is also the spatial playback output" :
+                                         "the configured silent output is a Windows default output";
+            }
             if (trusted) {
                 if (firstSafe.empty() || id < firstSafe) firstSafe = id;
                 if (session) state.sink = id;
