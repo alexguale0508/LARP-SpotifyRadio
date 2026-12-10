@@ -3,6 +3,7 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include <cstddef>
 
 namespace folder_radio {
 
@@ -22,5 +23,6 @@ struct Bridge {
     char artist[96];
     wchar_t cover[260];        // PNG of the embedded cover, "" when the file has none
 };
+static_assert(sizeof(Bridge) == 824 && offsetof(Bridge, title) == 44 && offsetof(Bridge, cover) == 300);
 
 }  // namespace folder_radio

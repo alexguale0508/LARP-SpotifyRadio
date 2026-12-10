@@ -60,7 +60,7 @@ int routeStatus(const AudioRouting::Endpoints& route) {
     return route.observedAlternative.empty() ? 24 : 25;
 }
 
-int inventory(IMMDeviceEnumerator& devices, const AudioRouting::Endpoints& route) {
+int inventory(IMMDeviceEnumerator& devices, const AudioRouting::Endpoints& route, const AudioSource& source) {
     std::array<std::wstring, ERole_enum_count> defaults{};
     for (int role = 0; role < ERole_enum_count; ++role) {
         ComPtr<IMMDevice> device;
@@ -84,7 +84,7 @@ int inventory(IMMDeviceEnumerator& devices, const AudioRouting::Endpoints& route
         const char* role = windows ? "main" : output ? "output" : alternate ? "alternate" : "reserved";
         alternatives += alternate ? 1u : 0u;
         HRESULT sessionStatus = S_OK;
-        const auto session = spotifySession(device.Get(), sessionStatus);
+        const auto session = spotifySession(device.Get(), sessionStatus, source);
         std::printf("Device\t%s\t%d\t%s\n", role,
             session != 0 && session != 0xffffffff && SUCCEEDED(sessionStatus), nameOf(*device.Get()).c_str());
     }
@@ -193,7 +193,7 @@ int wmain(int argc, wchar_t** argv) {
         if (FAILED(hr)) result = setup_audio::report(21, hr);
         else {
             const auto route = routing.inspect(*devices.Get());
-            if (action == L"--inventory") result = setup_audio::inventory(*devices.Get(), route);
+            if (action == L"--inventory") result = setup_audio::inventory(*devices.Get(), route, routing.source());
             else if (action == L"--confirm") {
                 const bool confirmed = routing.confirmAssignedRoute(*devices.Get(), argv[2]);
                 const auto code = setup_audio::routeStatus(route);

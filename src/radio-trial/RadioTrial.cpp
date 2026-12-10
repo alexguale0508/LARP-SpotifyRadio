@@ -30,6 +30,7 @@ RADIO_IMPORT void showNotification(const char*);
 #include "../spatial-radio/RadioLifetime.h"
 #include "DesktopBridge.h"
 #include "MetadataRefresh.h"
+#include "RadioClaim.h"
 #include "../spatial-radio/VehiclePosition.h"
 #include "../spatial-radio/SpatialSettings.h"
 namespace {
@@ -421,6 +422,8 @@ void trial() {
     metadata_preview::desktop.store(bridge, std::memory_order_release);
     if (!bridge) logLine("[RadioTrial] Spotify desktop audio is unavailable.");
     const auto notifications = NotificationSettings::load();
+    const auto settingsFile = moduleDirectory(radioModule) + L"SpotifyRadio.ini";
+    const bool entryDiagnostics = GetPrivateProfileIntW(L"Diagnostics", L"RadioEntry", 0, settingsFile.c_str()) == 1;
     if (bridge && pause_signal::supported(base)) {
         try {
             std::thread(pause_signal::run, base, bridge, stopEvent).detach();
@@ -458,7 +461,7 @@ void trial() {
             lastReceiverOff = receiverOff;
         }
         const bool audible = gain.left > 0 || gain.right > 0;
-        if (seated) {
+        if (entryDiagnostics && seated) {
             const std::array<int64_t, 11> state{sample.engineAudio, sample.receiverEnabled,
                 sample.powerRequest, sample.stockCanPlay, sample.stationKey, index, selected,
                 sample.spotifyReceiver, sample.receiverAllowed, retuning, audible};
@@ -487,7 +490,10 @@ void trial() {
             metadata_preview::queueTrackChange(*bridge, selected && seated && !receiverOff);
             const bool active = gain.left > 0 || gain.right > 0;
             InterlockedExchange(&bridge->active, active ? 1 : 0);
+            InterlockedExchange(&bridge->selected, selected ? 1 : 0);
             InterlockedExchange64(&bridge->tick, static_cast<LONG64>(GetTickCount64()));
+            if (notifications.multimedia && selected && InterlockedExchange(&bridge->mediaNotice, 0))
+                showNotification("Spotify Radio: media session unavailable.");
             if (notifications.track && selected && active) showNowPlaying(*bridge, displayedSequence);
             if (!selected) displayedSequence = 0;
         }
@@ -511,21 +517,17 @@ void requestRadioStop() {
 
 void runRadio(HMODULE module) {
     const DWORD pid = GetCurrentProcessId();
-    const auto claimName = L"Local\\SpotifyRadio-Owner-" + std::to_wstring(pid);
-    const HANDLE claim = CreateMutexW(nullptr, FALSE, claimName.c_str());
-    if (!claim) return;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        CloseHandle(claim);
-        logLine("[SpotifyRadio] Another loader already owns the radio.");
-        return;
-    }
-    radioModule = module;
     const auto base = reinterpret_cast<uintptr_t>(getGameBase());
     if (!supported(base) || !vehicle_position::available() || !receiverSupported(base)) {
-        CloseHandle(claim);
         logLine("[SpotifyRadio] Required build signatures or natives are unavailable.");
         return;
     }
+    const HANDLE claim = claimRadioProcess();
+    if (!claim) {
+        logLine("[SpotifyRadio] The radio could not claim this process.");
+        return;
+    }
+    radioModule = module;
     HMODULE pinned = nullptr;
     // The stock registry and verified UI hooks retain references for the game session.
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,

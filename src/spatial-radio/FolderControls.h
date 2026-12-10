@@ -11,7 +11,7 @@ struct ControlInput {
         };
         constexpr const wchar_t* keyNames[]{L"PlayPauseKey", L"NextKey", L"PreviousKey", L"VolumeUpKey", L"VolumeDownKey"};
         constexpr const wchar_t* padNames[]{L"PlayPausePad", L"NextPad", L"PreviousPad", L"VolumeUpPad", L"VolumeDownPad"};
-        constexpr UINT defaults[]{VK_F6, VK_F7, VK_F8, VK_F9, VK_F10};
+        constexpr UINT defaults[]{'K', 'L', 'J', 'U', 'M'};
         enabled = setting(L"Enabled", 1, 1) != 0;
         modifier = setting(L"PadModifier", 0, 65535);
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -19,6 +19,8 @@ struct ControlInput {
             buttons[i] = setting(padNames[i], 0, 65535);
         }
     }
+
+    bool isEnabled() const { return enabled; }
 
     unsigned poll(DWORD pid, bool selected) {
         if (!enabled) return 0;

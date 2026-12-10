@@ -10,9 +10,12 @@ struct DesktopBridge {
     uint32_t titleSize, artistSize;
     volatile LONG pauseStatus;
     char title[textCapacity], artist[textCapacity];
+    volatile LONG commands;
+    volatile LONG selected;
+    volatile LONG mediaNotice;
 };
-static_assert(sizeof(DesktopBridge) == 416 && offsetof(DesktopBridge, title) == 32 &&
-              offsetof(DesktopBridge, artist) == 224 && offsetof(DesktopBridge, pauseStatus) == 28);
+static_assert(sizeof(DesktopBridge) == 432 && offsetof(DesktopBridge, title) == 32 &&
+              offsetof(DesktopBridge, artist) == 224 && offsetof(DesktopBridge, pauseStatus) == 28 && offsetof(DesktopBridge, commands) == 416);
 
 HMODULE radioModule;
 
@@ -67,6 +70,7 @@ DesktopBridge* startDesktop() {
 struct NotificationSettings {
     bool station;
     bool track;
+    bool multimedia;
 
     static NotificationSettings load() {
         const auto directory = moduleDirectory(radioModule);
@@ -76,7 +80,8 @@ struct NotificationSettings {
             return GetPrivateProfileIntW(L"UI", key, fallback, file.c_str()) == 1;
         };
         const bool legacy = read(L"ShowInGameNotifications", 0);
-        return {read(L"StationNotifications", legacy), read(L"TrackNotifications", legacy)};
+        const bool card = GetPrivateProfileIntW(L"Card", L"Enabled", 0, file.c_str()) == 1;
+        return {read(L"StationNotifications", legacy), !card && read(L"TrackNotifications", legacy), read(L"MediaNotices", 0)};
     }
 };
 

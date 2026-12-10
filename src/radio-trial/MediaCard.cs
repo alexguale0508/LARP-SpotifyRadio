@@ -1,0 +1,218 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+internal sealed class CardState {
+    internal string Title, Artist, Source;
+    internal long Position, Duration;
+    internal bool Playing;
+    internal byte[] Cover;
+    internal ulong Stamp;
+}
+
+internal sealed class CardSettings {
+    internal bool Enabled, AutoShow;
+    internal int X, Y, Scale, Opacity, Seconds;
+}
+
+internal sealed class MediaCard : Form {
+    [StructLayout(LayoutKind.Sequential)] struct Rect { internal int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct PointNative { internal int X,Y; }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref PointNative point);
+    [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+
+    readonly CardSettings settings;
+    readonly Process game;
+    readonly WaitHandle stop;
+    readonly MemoryMappedViewAccessor radio;
+    readonly Func<CardState> getState;
+    readonly bool local;
+    readonly System.Windows.Forms.Timer timer;
+    readonly Font titleFont=new Font("Segoe UI",12,FontStyle.Bold,GraphicsUnit.Pixel);
+    readonly Font bodyFont=new Font("Segoe UI",10,GraphicsUnit.Pixel);
+    readonly Font smallFont=new Font("Segoe UI",9,GraphicsUnit.Pixel);
+    readonly StringFormat clipped=new StringFormat {Trimming=StringTrimming.EllipsisCharacter,FormatFlags=StringFormatFlags.NoWrap};
+    CardState state;
+    Image cover;
+    byte[] coverBytes;
+    ulong visibleUntil;
+    bool selected;
+    int localSerial;
+    MemoryMappedFile localMap;
+    MemoryMappedViewAccessor localView;
+
+    internal MediaCard(CardSettings settings, Process game, WaitHandle stop, MemoryMappedViewAccessor radio,
+                       bool local, Func<CardState> getState) {
+        this.settings=settings; this.game=game; this.stop=stop; this.radio=radio; this.local=local; this.getState=getState;
+        FormBorderStyle=FormBorderStyle.None;
+        ShowInTaskbar=false;
+        TopMost=true;
+        DoubleBuffered=true;
+        StartPosition=FormStartPosition.Manual;
+        BackColor=Color.FromArgb(19,21,21);
+        ForeColor=Color.White;
+        Opacity=settings.Opacity/100.0;
+        timer=new System.Windows.Forms.Timer {Interval=125};
+        timer.Tick+=(sender,args)=>UpdateCard();
+        timer.Start();
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams {
+        get {
+            var result=base.CreateParams;
+            result.ExStyle|=0x08000000|0x00000080|0x00000020;
+            return result;
+        }
+    }
+
+    internal static byte[] ReadCoverFile(string filename) {
+        if (String.IsNullOrEmpty(filename)) return null;
+        try {
+            using(var file=new FileStream(filename,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
+                if(file.Length<=0||file.Length>1024*1024)return null;
+                using(var reader=new BinaryReader(file))return reader.ReadBytes((int)file.Length);
+            }
+        } catch(IOException) { return null; }
+          catch(UnauthorizedAccessException) { return null; }
+    }
+
+    CardState LocalState() {
+        if(localView==null) {
+            try {
+                localMap=MemoryMappedFile.OpenExisting(@"Local\LarpRadioFolder-"+game.Id,MemoryMappedFileRights.Read);
+                localView=localMap.CreateViewAccessor(0,824,MemoryMappedFileAccess.Read);
+            } catch(IOException) {
+                if(localMap!=null)localMap.Dispose();
+                localMap=null;
+                return null;
+            }
+        }
+        if(localView.ReadUInt32(0)!=0x3146524c)return null;
+        int serial=localView.ReadInt32(4);
+        if((serial&1)!=0)return state;
+        var next=new CardState {
+            Title=state==null?"":state.Title, Artist=state==null?"":state.Artist, Source="Local",
+            Position=localView.ReadInt64(16), Duration=localView.ReadInt64(24), Stamp=localView.ReadUInt64(32),
+            Playing=localView.ReadInt32(8)==3, Cover=state==null?null:state.Cover,
+        };
+        if(serial!=localSerial) {
+            var metadata=new byte[776];
+            localView.ReadArray(44,metadata,0,metadata.Length);
+            Thread.MemoryBarrier();
+            if(localView.ReadInt32(4)!=serial)return state;
+            next.Title=ReadValue(Encoding.UTF8,metadata,0,160);
+            next.Artist=ReadValue(Encoding.UTF8,metadata,160,96);
+            string coverPath=ReadValue(Encoding.Unicode,metadata,256,520);
+            // Only accept the deterministic path used by the local decoder for this user.
+            var directory=Path.GetFullPath(Path.Combine(Path.GetTempPath(),"SpotifyRadio"))+Path.DirectorySeparatorChar;
+            if(coverPath.StartsWith(directory,StringComparison.OrdinalIgnoreCase)&&
+                String.Equals(Path.GetExtension(coverPath),".png",StringComparison.OrdinalIgnoreCase)&&
+                Path.GetFileName(coverPath).StartsWith("cover-",StringComparison.OrdinalIgnoreCase)&&
+                Path.GetDirectoryName(coverPath)==directory.TrimEnd(Path.DirectorySeparatorChar))
+                next.Cover=ReadCoverFile(coverPath);
+            else next.Cover=null;
+            localSerial=serial;
+        }
+        return next;
+    }
+
+    static string ReadValue(Encoding encoding, byte[] bytes,int offset,int count) {
+        return encoding.GetString(bytes,offset,count).Split('\0')[0];
+    }
+
+    void UpdateCard() {
+        if(game.HasExited||stop.WaitOne(0)) { Application.ExitThread(); return; }
+        ulong now=GetTickCount64(), tick=radio.ReadUInt64(8);
+        var foreground=GetForegroundWindow();
+        uint owner;
+        GetWindowThreadProcessId(foreground,out owner);
+        if(owner!=(uint)game.Id || radio.ReadInt32(420)!=1 || tick==0 || tick>now || now-tick>500) {
+            selected=false;
+            if(Visible)Hide();
+            return;
+        }
+        var next=local?LocalState():getState();
+        if(next!=null && (!selected || settings.AutoShow &&
+            (state==null||next.Title!=state.Title||next.Artist!=state.Artist)))
+            visibleUntil=now+(ulong)settings.Seconds*1000;
+        selected=next!=null&&!String.IsNullOrWhiteSpace(next.Title);
+        state=next;
+        if(state==null||String.IsNullOrWhiteSpace(state.Title)||now>=visibleUntil) { if(Visible)Hide(); return; }
+        Rect client;
+        var origin=new PointNative();
+        if(!GetClientRect(foreground,out client)||!ClientToScreen(foreground,ref origin)) { Hide(); return; }
+        int width=client.Right-client.Left,height=client.Bottom-client.Top;
+        if(width<320||height<220) { Hide(); return; }
+        int cardWidth=Math.Min(width/2,Math.Max(160,width*settings.Scale/100));
+        int cardHeight=Math.Min(height/4,Math.Max(66,cardWidth*35/100));
+        var bounds=new Rectangle(origin.X+(width-cardWidth)*settings.X/100,
+            origin.Y+(height-cardHeight)*settings.Y/100,cardWidth,cardHeight);
+        if(bounds!=Bounds)Bounds=bounds;
+        if(!Object.ReferenceEquals(coverBytes,state.Cover)) {
+            if(cover!=null)cover.Dispose();
+            cover=null;
+            coverBytes=state.Cover;
+            if(coverBytes!=null) {
+                try {
+                    using(var memory=new MemoryStream(coverBytes,false))
+                    using(var image=Image.FromStream(memory,false,true))
+                        if(image.Width<=4096&&image.Height<=4096)cover=new Bitmap(image,256,256);
+                } catch(ArgumentException) {}
+                  catch(OutOfMemoryException) {}
+            }
+        }
+        if(!Visible)Show();
+        Invalidate();
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+        base.OnPaint(e);
+        if(state==null)return;
+        e.Graphics.ScaleTransform(ClientSize.Width/290f,ClientSize.Height/100f);
+        using(var panel=new SolidBrush(Color.FromArgb(41,44,44)))
+        using(var accent=new SolidBrush(Color.FromArgb(30,215,96)))
+        using(var dim=new SolidBrush(Color.FromArgb(180,190,186))) {
+            e.Graphics.FillRectangle(accent,0,0,290,2);
+            e.Graphics.FillRectangle(panel,12,13,67,67);
+            if(cover!=null)e.Graphics.DrawImage(cover,12,13,67,67);
+            else e.Graphics.DrawString("Spotify Radio",smallFont,dim,new RectangleF(16,40,60,20),clipped);
+            e.Graphics.DrawString(state.Title,titleFont,Brushes.White,new RectangleF(90,15,190,21),clipped);
+            e.Graphics.DrawString(state.Artist,bodyFont,dim,new RectangleF(90,36,190,18),clipped);
+            long position=Math.Max(0,state.Position);
+            ulong now=GetTickCount64();
+            if(state.Playing&&!local&&state.Stamp>0&&state.Stamp<now)position+=(long)(now-state.Stamp);
+            if(state.Duration>0)position=Math.Min(position,state.Duration);
+            string caption=(state.Playing?"Playing":"Paused")+"   "+state.Source;
+            if(state.Duration>0)caption+="   "+FormatTime(position)+" / "+FormatTime(state.Duration);
+            e.Graphics.DrawString(caption,smallFont,dim,new RectangleF(90,57,190,16),clipped);
+            e.Graphics.FillRectangle(panel,90,77,186,3);
+            if(state.Duration>0)e.Graphics.FillRectangle(accent,90,77,186f*position/state.Duration,3);
+        }
+    }
+
+    static string FormatTime(long milliseconds) {
+        long seconds=milliseconds/1000;
+        return (seconds/60)+":"+(seconds%60).ToString("00");
+    }
+
+    protected override void Dispose(bool disposing) {
+        if(disposing) {
+            timer.Dispose();
+            titleFont.Dispose(); bodyFont.Dispose(); smallFont.Dispose(); clipped.Dispose();
+            if(cover!=null)cover.Dispose();
+            if(localView!=null)localView.Dispose();
+            if(localMap!=null)localMap.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}

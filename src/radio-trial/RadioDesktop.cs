@@ -9,15 +9,18 @@ using System.Threading;
 using System.Threading.Tasks;
 using Windows.Media.Control;
 using Windows.Foundation;
+using Windows.Storage.Streams;
+using System.Windows.Forms;
 
 internal static class RadioDesktop {
     const int Magic=0x53505231;
-    const int Size=416;
+    const int Size=432;
     const int TextBytes=192;
     const int TrackOffset=32;
     const int ArtistOffset=224;
     static readonly object logLock=new object();
     static StreamWriter log;
+    static CardState cardState;
 
     [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
 
@@ -53,16 +56,53 @@ internal static class RadioDesktop {
         view.Write(16,sequence+2);
     }
 
-    static bool Spotify(GlobalSystemMediaTransportControlsSession session) {
-        string id=session.SourceAppUserModelId;
-        return String.Equals(id,"Spotify",StringComparison.OrdinalIgnoreCase) ||
-               String.Equals(id,"Spotify.exe",StringComparison.OrdinalIgnoreCase) ||
-               id.StartsWith("SpotifyAB.SpotifyMusic_",StringComparison.OrdinalIgnoreCase) ||
-               id.EndsWith(@"\Spotify.exe",StringComparison.OrdinalIgnoreCase);
+    static string Option(string folder, string section, string key, string fallback) {
+        var value = new StringBuilder(8192);
+        GetPrivateProfileString(section, key, fallback, value, (uint)value.Capacity,
+            Path.Combine(folder, "SpotifyRadio.ini"));
+        return value.ToString();
+    }
+
+    static Func<GlobalSystemMediaTransportControlsSession,bool> SessionFilter(string folder) {
+        var mode = Option(folder, "Source", "Mode", "app");
+        if (String.Equals(mode, "app", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(mode, "spotify", StringComparison.OrdinalIgnoreCase))
+            return session => SpotifyMetadataSource(session.SourceAppUserModelId);
+        if (!String.Equals(mode, "external", StringComparison.OrdinalIgnoreCase)) return session => false;
+        var image = Option(folder, "Source", "ExecutablePath", "");
+        var selected = Option(folder, "Source", "SessionId", "");
+        var names = new[]{"vlc.exe", "AppleMusic.exe", "TIDAL.exe", "Deezer.exe"};
+        if (image.Length < 4 || image[1] != ':' || image[2] != '\\' || !File.Exists(image) ||
+            !names.Contains(Path.GetFileName(image), StringComparer.OrdinalIgnoreCase) || String.IsNullOrWhiteSpace(selected))
+            return session => false;
+        // A browser session can represent any tab in the browser process.
+        if (new[]{"chrome", "firefox", "msedge", "opera", "vivaldi", "brave", "discord"}.Any(
+            id => selected.IndexOf(id, StringComparison.OrdinalIgnoreCase) >= 0)) return session => false;
+        if (selected.IndexOf(Path.GetFileNameWithoutExtension(image),StringComparison.OrdinalIgnoreCase)<0) return session => false;
+        return session => String.Equals(session.SourceAppUserModelId, selected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static GlobalSystemMediaTransportControlsSession UniqueSession(
+        GlobalSystemMediaTransportControlsSessionManager manager,
+        Func<GlobalSystemMediaTransportControlsSession,bool> filter) {
+        var candidates = manager.GetSessions().Where(filter).Take(2).ToArray();
+        return candidates.Length == 1 ? candidates[0] : null;
+    }
+
+    static void Transport(GlobalSystemMediaTransportControlsSession session, int commands) {
+        var info = session.GetPlaybackInfo();
+        Task<bool> pending = null;
+        if ((commands & 1) != 0) {
+            if (info.PlaybackStatus == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing) {
+                if (info.Controls.IsPauseEnabled) pending = session.TryPauseAsync().AsTask();
+            } else if (info.Controls.IsPlayEnabled) pending = session.TryPlayAsync().AsTask();
+        } else if ((commands & 2) != 0 && info.Controls.IsNextEnabled) pending = session.TrySkipNextAsync().AsTask();
+        else if ((commands & 4) != 0 && info.Controls.IsPreviousEnabled) pending = session.TrySkipPreviousAsync().AsTask();
+        if (pending != null) pending.Wait(750);
     }
 
     // The pause flag is separate from the spatial audio and radio-selection state.
-    static void WatchGamePause(MemoryMappedViewAccessor view, ManualResetEvent stop) {
+    static void WatchGamePause(MemoryMappedViewAccessor view, ManualResetEvent stop, Func<GlobalSystemMediaTransportControlsSession,bool> filter) {
         try {
             var request=GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask();
             if(!request.Wait(4000)) { Note("Spotify pause control initialization timed out.");return; }
@@ -70,7 +110,7 @@ internal static class RadioDesktop {
             GlobalSystemMediaTransportControlsSession owner=null;
             Task<bool> pendingPause=null;
             bool inMenu=false, sawPaused=false;
-            int lastGameState=0;
+            int lastGameState=0, lastCommand=0;
             while(!stop.WaitOne(100)) {
                 int gameState=view.ReadInt32(28);
                 if(gameState!=lastGameState) {
@@ -81,6 +121,19 @@ internal static class RadioDesktop {
                 bool entered=gameState==2&&!inMenu;
                 if(gameState!=0)inMenu=gameState==2;
                 try {
+                    int command = view.ReadInt32(416);
+                    if (command != lastCommand) {
+                        lastCommand = command;
+                        ulong now = GetTickCount64(), tick = view.ReadUInt64(8);
+                        if (view.ReadInt32(420) == 1 && tick != 0 && tick <= now && now-tick <= 400) {
+                            var chosen = UniqueSession(manager, filter);
+                            if (chosen != null) {
+                                owner = null;
+                                pendingPause = null;
+                                Transport(chosen, command & 7);
+                            }
+                        }
+                    }
                     if(pendingPause!=null) {
                         if(!pendingPause.IsCompleted)continue;
                         var completed=pendingPause;
@@ -90,7 +143,7 @@ internal static class RadioDesktop {
                     }
 
                     if(owner!=null) {
-                        var current=manager.GetSessions().FirstOrDefault(Spotify);
+                        var current=UniqueSession(manager, filter);
                         if(!Object.Equals(current,owner)) { owner=null;continue; }
                         var status=owner.GetPlaybackInfo().PlaybackStatus;
                         if(status==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused) {
@@ -108,8 +161,8 @@ internal static class RadioDesktop {
                         continue;
                     }
 
-                    if(!entered)continue;
-                    var session=manager.GetSessions().FirstOrDefault(Spotify);
+                    if(!entered || view.ReadInt32(420)!=1)continue;
+                    var session=UniqueSession(manager, filter);
                     if(session==null)continue;
                     var info=session.GetPlaybackInfo();
                     if(info.PlaybackStatus!=GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing||
@@ -165,13 +218,42 @@ internal static class RadioDesktop {
         return LogValue(id.Substring(id.LastIndexOfAny(new[]{'\\','/'})+1));
     }
 
-    static void TrackWatcher(string name, ManualResetEvent stop) {
+    static byte[] ReadThumbnail(IRandomAccessStreamReference source) {
+        if (source == null) return null;
+        try {
+            using(var cancel = new CancellationTokenSource(500)) {
+                using(var stream=source.OpenReadAsync().AsTask(cancel.Token).GetAwaiter().GetResult()) {
+                    if(stream.Size==0||stream.Size>1024*1024)return null;
+                    using(var reader=new DataReader(stream)) {
+                        var size=reader.LoadAsync((uint)stream.Size).AsTask(cancel.Token).GetAwaiter().GetResult();
+                        if(size==0||size>1024*1024)return null;
+                        var bytes=new byte[size];
+                        reader.ReadBytes(bytes);
+                        return bytes;
+                    }
+                }
+            }
+        } catch(Exception) { return null; }
+    }
+
+    static CardSettings ReadCardSettings(string folder) {
+        Func<string,int,int,int,int> read=(name,fallback,min,max)=>{
+            int value;
+            return Int32.TryParse(Option(folder,"Card",name,""),out value) ? Math.Min(max,Math.Max(min,value)) : fallback;
+        };
+        return new CardSettings {Enabled=read("Enabled",0,0,1)==1, AutoShow=read("AutoShow",1,0,1)==1,
+            X=read("X",95,0,100), Y=read("Y",13,0,100), Scale=read("Size",20,12,35),
+            Opacity=read("Opacity",94,25,100), Seconds=read("DurationSeconds",6,1,30)};
+    }
+
+    static void TrackWatcher(string name, ManualResetEvent stop, Func<GlobalSystemMediaTransportControlsSession,bool> filter,
+                             bool renderCard, string sourceLabel, bool mediaNotices) {
         try {
             using(var map=MemoryMappedFile.OpenExisting(name,MemoryMappedFileRights.ReadWrite))
             using(var view=map.CreateViewAccessor(0,Size,MemoryMappedFileAccess.ReadWrite))
             using(var changed=new AutoResetEvent(true)) {
                 var request=GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask();
-                if(!request.Wait(4000)) { Note("Spotify metadata initialization timed out.");return; }
+                if(!request.Wait(4000)) { Note("Media metadata initialization timed out."); if(mediaNotices)view.Write(424,1); return; }
                 var manager=request.Result;
                 GlobalSystemMediaTransportControlsSession observed=null;
                 Note("GSMTC metadata manager ready.");
@@ -183,6 +265,7 @@ internal static class RadioDesktop {
                 TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager,CurrentSessionChangedEventArgs> currentChanged =
                     (sender,args)=>{Interlocked.Increment(ref currentEvents);Signal(changed);};
                 string lastTitle=null, lastArtist=null;
+                byte[] artwork=null;
                 bool hadError=false, timedOut=false;
                 string previousInventory=null;
                 int wake;
@@ -198,16 +281,14 @@ internal static class RadioDesktop {
                             int focus=Interlocked.Exchange(ref currentEvents,0);
                             var current=manager.GetCurrentSession();
                             var available=manager.GetSessions();
-                            var candidates=available.Where(item=>SpotifyMetadataSource(item.SourceAppUserModelId)).ToList();
-                            if(current!=null&&SpotifyMetadataSource(current.SourceAppUserModelId)&&!candidates.Contains(current))
+                            var candidates=available.Where(filter).ToList();
+                            if(current!=null&&filter(current)&&!candidates.Contains(current))
                                 candidates.Add(current);
                             var session=candidates.OrderByDescending(item=>SessionPriority(item,current))
                                 .ThenByDescending(SessionUpdated).ThenByDescending(item=>Object.Equals(item,observed))
                                 .FirstOrDefault();
-                            string inventory=String.Format("total={0} spotify={1} current={2} candidates=[{3}] sources=[{4}]",
-                                available.Count,candidates.Count,SessionLabel(current),
-                                String.Join(", ",candidates.Select(SessionLabel)),
-                                String.Join(", ",available.Take(12).Select(SessionLabel)));
+                            if(sourceLabel!="Spotify" && candidates.Count!=1)session=null;
+                            string inventory=String.Format("total={0} matching={1}", available.Count,candidates.Count);
                             if(inventory!=previousInventory||!Object.Equals(session,observed)) {
                                 Note("GSMTC sessions "+inventory+" selected="+SessionLabel(session));
                                 previousInventory=inventory;
@@ -224,6 +305,7 @@ internal static class RadioDesktop {
                                 }
                             }
                             string title="",artist="";
+                            IRandomAccessStreamReference thumbnail=null;
                             if(observed!=null) {
                                 using(var cancel=new CancellationTokenSource()) {
                                     var requestTrack=observed.TryGetMediaPropertiesAsync().AsTask(cancel.Token);
@@ -237,9 +319,20 @@ internal static class RadioDesktop {
                                     if(track==null)continue;
                                     title=track.Title??"";
                                     artist=track.Artist??"";
+                                    if(renderCard)thumbnail=track.Thumbnail;
                                 }
                             }
                             timedOut=false;
+                            if(renderCard && observed!=null) {
+                                if(title!=lastTitle||artist!=lastArtist||sessions!=0)artwork=ReadThumbnail(thumbnail);
+                                var timeline=observed.GetTimelineProperties();
+                                var playing=observed.GetPlaybackInfo().PlaybackStatus==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                                double lag=playing?Math.Max(0,(DateTimeOffset.UtcNow-timeline.LastUpdatedTime).TotalMilliseconds):0;
+                                Volatile.Write(ref cardState,new CardState {Title=title,Artist=artist,Source=sourceLabel,
+                                    Position=(long)(timeline.Position-timeline.StartTime).TotalMilliseconds+(long)Math.Min(lag,60000),
+                                    Duration=(long)(timeline.EndTime-timeline.StartTime).TotalMilliseconds,Playing=playing,
+                                    Cover=artwork,Stamp=GetTickCount64()});
+                            } else if(renderCard)Volatile.Write(ref cardState,null);
                             if(title!=lastTitle||artist!=lastArtist) {
                                 Publish(view,title,artist);
                                 Note(String.Format("GSMTC published seq={0} titleBytes={1} artistBytes={2} wake={3} sessionEvents={4} mediaEvents={5} currentEvents={6} app={7} title=<{8}> artist=<{9}>",
@@ -275,10 +368,10 @@ internal static class RadioDesktop {
         var install = new DirectoryInfo(folder);
         if (!File.Exists(Path.Combine(install.FullName, "SpotifyRadioVise.asi"))) return false;
         for (var parent = install.Parent; parent != null && install.FullName.Length - parent.FullName.Length < 180; parent = parent.Parent) {
-            if (String.Equals(parent.Name, "vise", StringComparison.OrdinalIgnoreCase) &&
-                File.Exists(Path.Combine(parent.FullName, "vise_core.dll"))) {
+            if (File.Exists(Path.Combine(parent.FullName, "vise_core.dll"))) {
                 string runner = Path.GetDirectoryName(Path.GetFullPath(executable));
-                string host = parent.Parent.FullName;
+                string host = String.Equals(parent.Name, "vise", StringComparison.OrdinalIgnoreCase) ?
+                    parent.Parent.FullName : parent.FullName;
                 return String.Equals(host, runner, StringComparison.OrdinalIgnoreCase) ||
                     String.Equals(host, Path.Combine(runner, "bin"), StringComparison.OrdinalIgnoreCase);
             }
@@ -299,6 +392,8 @@ internal static class RadioDesktop {
     }
 
     static int SelfTest() {
+        var defaults=ReadCardSettings(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "missing-card-config"));
+        if(defaults.Enabled||!defaults.AutoShow||defaults.Seconds!=6||defaults.Opacity!=94)return 16;
         string root = Path.GetFullPath("Test LARP");
         string bin = Path.Combine(root, "bin");
         string executable = Path.Combine(bin, "larp.exe");
@@ -346,7 +441,24 @@ internal static class RadioDesktop {
         return String.Equals(mode.ToString(), "folder", StringComparison.OrdinalIgnoreCase);
     }
 
-    [MTAThread]
+    static void WaitForGame(Process game, EventWaitHandle lifetime, MemoryMappedViewAccessor view, bool folderMode, CardSettings settings) {
+        if (!settings.Enabled) {
+            while(!game.WaitForExit(350)&&!lifetime.WaitOne(0)) {}
+            return;
+        }
+        ShowCard(game,lifetime,view,folderMode,settings);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static void ShowCard(Process game, EventWaitHandle lifetime, MemoryMappedViewAccessor view, bool folderMode, CardSettings settings) {
+        Application.EnableVisualStyles();
+        using(var card=new MediaCard(settings,game,lifetime,view,folderMode,()=>Volatile.Read(ref cardState))) {
+            card.FormClosed+=(sender,args)=>Application.ExitThread();
+            Application.Run();
+        }
+    }
+
+    [STAThread]
     static int Main(string[] args) {
         if(args.Length==1&&args[0]=="--self-test")return SelfTest();
         int pid;
@@ -371,20 +483,25 @@ internal static class RadioDesktop {
                                 return 4;
                             }
                             Note("Connected to LARP native radio station.");
+                            var card=ReadCardSettings(folder);
                             if(FolderMode(folder)) {
-                                while(!game.WaitForExit(350)&&!lifetime.WaitOne(0)) {}
+                                WaitForGame(game,lifetime,view,true,card);
                                 return 0;
                             }
                             var stop=new ManualResetEvent(false);
-                            var metadata=new Thread(()=>TrackWatcher(name,stop));
+                            var filter=SessionFilter(folder);
+                            var metadata=new Thread(()=>TrackWatcher(name,stop,filter,card.Enabled,
+                                String.Equals(Option(folder,"Source","Mode","app"),"external",StringComparison.OrdinalIgnoreCase) ?
+                                Path.GetFileNameWithoutExtension(Option(folder,"Source","ExecutablePath","")) : "Spotify",
+                                Option(folder,"UI","MediaNotices","0")=="1"));
                             metadata.IsBackground=true;
                             metadata.Start();
-                            var pause=new Thread(()=>WatchGamePause(view,stop));
+                            var pause=new Thread(()=>WatchGamePause(view,stop,filter));
                             pause.IsBackground=true;
                             pause.Start();
                             try {
-                                while(!game.WaitForExit(350)&&!lifetime.WaitOne(0)) {}
-                                Note("LARP exited. Metadata watcher stopped.");
+                                WaitForGame(game,lifetime,view,false,card);
+                                Note("Game session ended. Metadata watcher stopped.");
                             } finally {
                                 stop.Set();
                                 bool pauseStopped=pause.Join(1100);

@@ -2,6 +2,8 @@
 #include <cstring>
 #include "../src/vise-sdk/vise.h"
 #include "../src/radio-trial/MetadataRefresh.h"
+#include "../src/radio-trial/RadioClaim.h"
+#include "../src/spatial-radio/AudioSource.h"
 
 namespace {
 vise_tick_fn callback = nullptr;
@@ -27,10 +29,22 @@ vise_status_t VISE_CALL resolve(void*, vise_str_view_t, uint64_t*) { return VISE
 }
 
 int main() {
+    const AudioSource alternate{AudioSource::Mode::External, LR"(C:\Players\VLC\vlc.exe)"};
+    if (!alternate.matches(LR"(c:\players\vlc\vlc.exe)") ||
+        alternate.matches(LR"(C:\Downloads\vlc.exe)") ||
+        alternate.matches(LR"(C:\Players\Discord.exe)") ||
+        AudioSource{}.matches(LR"(C:\Players\chrome.exe)")) return 12;
     MetadataRefresh refresh;
     if (refresh.publish(2, false) || refresh.publish(3, true) || refresh.publish(4, true) != 4 ||
         refresh.publish(4, true) || refresh.publish(4, false) || refresh.publish(4, true) != 4 ||
         refresh.publish(6, true) != 6) return 9;
+    const HANDLE first = claimRadioProcess();
+    if (!first || claimRadioProcess()) return 10;
+    CloseHandle(first);
+    const HANDLE released = claimRadioProcess();
+    if (!released) return 11;
+    CloseHandle(released);
+
     HMODULE module = LoadLibraryW(L"mods\\SpotifyRadioVise.asi");
     if (!module) return 1;
     const auto load = reinterpret_cast<vise_plugin_entry_fn>(GetProcAddress(module, "vise_plugin_init"));

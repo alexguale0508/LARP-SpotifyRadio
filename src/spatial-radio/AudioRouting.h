@@ -17,7 +17,7 @@ public:
         HRESULT scanError = S_OK;
     };
 
-    explicit AudioRouting(const wchar_t* settings, bool recover = true) {
+    explicit AudioRouting(const wchar_t* settings, bool recover = true) : source_(AudioSource::load(settings)) {
         wchar_t value[512]{};
         GetPrivateProfileStringW(L"AudioRouting", L"SilentEndpointId", L"", value, ARRAYSIZE(value), settings);
         manualSink_ = value;
@@ -34,7 +34,9 @@ public:
 
     ~AudioRouting() { restore(); }
 
-    bool autoRouting() const { return manualSink_.empty(); }
+    const AudioSource& source() const { return source_; }
+
+    bool autoRouting() const { return source_.mode == AudioSource::Mode::Spotify && manualSink_.empty(); }
 
     bool confirmAssignedRoute(IMMDeviceEnumerator& devices, const wchar_t* settings) const {
         const auto state = inspect(devices);
@@ -106,7 +108,7 @@ public:
             if (FAILED(collection->Item(i, &device))) return state;
             auto id = endpointId(*device.Get());
             if (id.empty()) return state;
-            const auto session = spotifySession(device.Get(), state.scanError);
+            const auto session = spotifySession(device.Get(), state.scanError, source_);
             if (session == 0xffffffff) {
                 if (SUCCEEDED(state.scanError)) state.scanError = HRESULT_FROM_WIN32(ERROR_MORE_DATA);
                 return state;
@@ -137,6 +139,7 @@ public:
     }
 
     bool redirect(DWORD pid, const std::wstring& sink) {
+        if (!autoRouting()) return false;
         if (!pid || pid == 0xffffffff || sink.empty() || !manualSink_.empty()) return false;
         const auto image = spotifyImage(pid);
         if (image.empty()) return false;
@@ -208,6 +211,7 @@ public:
     }
 
 private:
+    AudioSource source_;
     bool saveRecovery() const {
         constexpr wchar_t section[] = L"PendingSpotifyRestore";
         const bool written = WritePrivateProfileStringW(section, L"Image", image_.c_str(), journal_.c_str()) &&

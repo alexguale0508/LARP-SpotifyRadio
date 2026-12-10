@@ -18,6 +18,8 @@
 #include <wrl.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -167,13 +169,15 @@ public:
     ~Player() { stopAndJoin(); }
 
     // Folder and options; safe to call again when the INI changes (the playlist is rebuilt).
-    void configure(const std::wstring& folder, bool shuffle, bool subfolders) {
+    void configure(const std::wstring& folder, bool shuffle, bool subfolders, bool cover = true) {
         std::lock_guard<std::mutex> g(m_);
         const auto full = absoluteFolder(folder);
-        if (full == folder_ && shuffle == shuffle_ && subfolders == subfolders_ && started_) return;
+        if (full == folder_ && shuffle == shuffle_ && subfolders == subfolders_ && cover == readCover_ && started_) return;
         folder_ = full; shuffle_ = shuffle; subfolders_ = subfolders;
+        readCover_ = cover;
         dirty_ = true;
         jump_ = 0; hasJump_ = true;  // new folder: start over with its first track
+        ready_.notify_one();
     }
 
     void start() {
@@ -185,8 +189,14 @@ public:
     void command(LONG cmd) {
         if (cmd & kPlay) playing_ = true;
         if (cmd & kPause) playing_ = false;
-        if (cmd & kNext) { std::lock_guard<std::mutex> g(m_); jump_ = 1; hasJump_ = true; }
-        if (cmd & kPrev) { std::lock_guard<std::mutex> g(m_); jump_ = -1; hasJump_ = true; }
+        if (cmd & (kNext | kPrev)) {
+            std::lock_guard<std::mutex> g(m_);
+            if (!list_.empty() || dirty_) {
+                jump_ = (cmd & kNext) ? 1 : -1;
+                hasJump_ = true;
+                ready_.notify_one();
+            }
+        }
     }
 
     // Up to `frames` stereo frames of music at 44.1 kHz. 0 while paused or when the decoder is behind.
@@ -196,6 +206,7 @@ public:
         const size_t n = (std::min)(frames, ring_.size() / 2);
         for (size_t i = 0; i < 2 * n; ++i) { out[i] = ring_.front(); ring_.pop_front(); }
         played_ += n;
+        if (n) ready_.notify_one();
         return n;
     }
 
@@ -204,16 +215,17 @@ public:
         std::wstring cover;
         long long dur;
         size_t count;
+        uint64_t trackId;
         {
             std::lock_guard<std::mutex> g(m_);
-            title = title_; artist = artist_; cover = cover_; dur = durMs_; count = list_.size();
+            title = title_; artist = artist_; cover = cover_; dur = durMs_; count = list_.size(); trackId = trackId_;
         }
         InterlockedExchange(&b.tracks, static_cast<LONG>(count));
         InterlockedExchange(&b.status, count == 0 ? 0 : (playing_ ? 3 : 2));
         InterlockedExchange64(&b.posMs, static_cast<LONG64>(played_.load() * 1000 / 44100));
         InterlockedExchange64(&b.durMs, dur);
         InterlockedExchange64(&b.stamp, static_cast<LONG64>(GetTickCount64()));
-        if (title != shownTitle_ || artist != shownArtist_ || cover != shownCover_) {
+        if (trackId != shownTrack_) {
             InterlockedIncrement(&b.serial);  // odd: being written
             MemoryBarrier();
             copyText(b.title, sizeof b.title, title);
@@ -221,7 +233,7 @@ public:
             wcsncpy_s(b.cover, cover.c_str(), _TRUNCATE);
             MemoryBarrier();
             InterlockedIncrement(&b.serial);
-            shownTitle_ = title; shownArtist_ = artist; shownCover_ = cover;
+            shownTrack_ = trackId;
         }
     }
 
@@ -239,7 +251,8 @@ public:
 
 private:
     void stopAndJoin() {
-        stop_ = true;
+        { std::lock_guard<std::mutex> g(m_); stop_ = true; }
+        ready_.notify_one();
         if (thread_.joinable()) thread_.join();
     }
 
@@ -261,6 +274,16 @@ private:
         std::lock_guard<std::mutex> g(m_);
         list_ = std::move(files);
         index_ = 0;
+        if (list_.empty()) {
+            ring_.clear();
+            if (!cover_.empty()) DeleteFileW(cover_.c_str());
+            cover_.clear();
+            title_.clear();
+            artist_.clear();
+            durMs_ = 0;
+            played_ = 0;
+            ++trackId_;
+        }
     }
 
     // Moves index_ for a skip. Previous restarts the track when more than 3 s in.
@@ -292,7 +315,11 @@ private:
                 std::lock_guard<std::mutex> g(m_);
                 if (list_.empty()) path.clear(); else path = list_[index_ % list_.size()];
             }
-            if (path.empty()) { Sleep(300); continue; }
+            if (path.empty()) {
+                std::unique_lock<std::mutex> lock(m_);
+                ready_.wait(lock, [&] { return stop_.load() || dirty_.load(); });
+                continue;
+            }
             if (hasJump_) {
                 // A skip that arrived while the decoder was between tracks.
                 applyJump();
@@ -303,7 +330,11 @@ private:
             const bool ended = playOne(path);
             if (stop_) break;
             if (!ended) {  // could not open or decode it
-                if (++failures >= 3) { Sleep(1000); failures = 0; }
+                if (++failures >= 3) {
+                    std::unique_lock<std::mutex> lock(m_);
+                    ready_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || dirty_ || hasJump_; });
+                    failures = 0;
+                }
             } else failures = 0;
             if (dirty_) continue;
             if (hasJump_) { applyJump(); continue; }
@@ -344,11 +375,12 @@ private:
 
         const Tags tags = readTags(path);
         if (!cover_.empty()) DeleteFileW(cover_.c_str());
-        const std::wstring cover = extractCover(path);
+        const std::wstring cover = readCover_ ? extractCover(path) : std::wstring{};
         {
             std::lock_guard<std::mutex> g(m_);
             ring_.clear();
             played_ = 0;
+            ++trackId_;
             title_ = utf8(tags.title); artist_ = utf8(tags.artist); cover_ = cover; durMs_ = dur;
         }
 
@@ -359,13 +391,8 @@ private:
             if (FAILED(reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, nullptr, &sample))) return true;
             if (flags & MF_SOURCE_READERF_ERROR) return false;
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                while (!stop_ && !dirty_ && !hasJump_) {
-                    {
-                        std::lock_guard<std::mutex> g(m_);
-                        if (ring_.empty()) break;
-                    }
-                    Sleep(8);
-                }
+                std::unique_lock<std::mutex> lock(m_);
+                ready_.wait(lock, [&] { return ring_.empty() || stop_ || dirty_ || hasJump_; });
                 return true;
             }
             if (!sample) continue;
@@ -375,16 +402,15 @@ private:
             DWORD len = 0;
             if (FAILED(buf->Lock(&data, nullptr, &len))) continue;
             const short* pcm = reinterpret_cast<const short*>(data);
-            const size_t count = len / 2;
+            const size_t count = (len / sizeof(short)) & ~size_t(1);
             size_t done = 0;
-            while (done < count && !stop_ && !dirty_ && !hasJump_) {
-                {
-                    std::lock_guard<std::mutex> g(m_);
-                    const size_t room = ring_.size() < ringCap ? ringCap - ring_.size() : 0;
-                    const size_t take = (std::min)(room, count - done) & ~size_t(1);  // whole stereo frames
-                    if (take) { ring_.insert(ring_.end(), pcm + done, pcm + done + take); done += take; }
-                }
-                if (done < count) Sleep(8);
+            while (done < count) {
+                std::unique_lock<std::mutex> lock(m_);
+                ready_.wait(lock, [&] { return ring_.size() < ringCap || stop_ || dirty_ || hasJump_; });
+                if (stop_ || dirty_ || hasJump_) break;
+                const size_t take = (std::min)(ringCap - ring_.size(), count - done);
+                ring_.insert(ring_.end(), pcm + done, pcm + done + take);
+                done += take;
             }
             buf->Unlock();
         }
@@ -392,6 +418,7 @@ private:
     }
 
     std::mutex m_;
+    std::condition_variable ready_;
     std::deque<short> ring_;
     std::vector<std::wstring> list_;
     size_t index_ = 0;
@@ -405,8 +432,8 @@ private:
     std::atomic<long long> played_{0};  // stereo frames the mixer has taken from the current track
     bool started_ = false;
     std::thread thread_;
-    std::string shownTitle_, shownArtist_;
-    std::wstring shownCover_;
+    std::atomic<bool> readCover_{true};
+    uint64_t trackId_ = 0, shownTrack_ = 0;
 };
 
 }  // namespace folder_radio
