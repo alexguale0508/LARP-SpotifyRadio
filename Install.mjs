@@ -12,6 +12,7 @@ const legacyPlugin = 'SpotifyRadioTrial.dll';
 const plugin = 'zSpotifyRadioTrial.dll';
 const helpers = ['SpotifySpatialAudio.exe', 'SpotifyRadioMetadata.exe'];
 const files = [plugin, ...helpers, 'SpotifyRadio.ini'];
+const config = 'SpotifyRadio.ini';
 const logs = ['SpotifyRadioDesktop.log', 'SpotifySpatialAudio.log'];
 const resources = [
     ['data.rpf', 'e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c'],
@@ -176,7 +177,9 @@ async function main() {
         const manifest = JSON.parse(fs.readFileSync(journal, 'utf8'));
         const installedPlugin = manifest.mods?.[plugin] ? plugin : legacyPlugin;
         assert(manifest.mods?.[installedPlugin], 'Installation manifest does not identify Spotify Radio.');
-        const installedFiles = [installedPlugin, ...helpers, 'SpotifyRadio.ini'];
+        const installedFiles = [installedPlugin, ...helpers];
+        const settings = path.join(mods, config);
+        if (exists(settings) && await hash(settings) === manifest.mods?.[config]) installedFiles.push(config);
         const game = fs.realpathSync(manifest.game);
         const targets = resources.map(([name, original]) => ({
             gameFile: path.join(game, name), name, original, patched: manifest.patched[name],
@@ -224,7 +227,7 @@ async function main() {
         assert(!exists(item.gameFile + '.spotify-radio-original') && !exists(item.gameFile + '.spotify-radio-stage'),
             'A previous Spotify Radio resource transaction exists.');
     }
-    for (const name of [legacyPlugin, ...files, ...logs, 'SpotifyAudioRouteRecovery.ini']) {
+    for (const name of [legacyPlugin, ...files.filter(name => name !== config), ...logs, 'SpotifyAudioRouteRecovery.ini']) {
         assert(!exists(path.join(mods, name)), 'Previous Spotify Radio file in mods: ' + name);
     }
     const manifest = {game, modsFolder: path.relative(larp, mods).split(path.sep).join('/'), patched: {}, mods: {}};
@@ -236,7 +239,10 @@ async function main() {
         for (const item of targets) {
             manifest.patched[item.name] = await hash(item.gameFile + '.spotify-radio-stage');
         }
-        for (const name of files) manifest.mods[name] = await hash(path.join(packageRoot, 'mods', name));
+        for (const name of files) {
+            const existingConfig = name === config && exists(path.join(mods, name));
+            if (!existingConfig) manifest.mods[name] = await hash(path.join(packageRoot, 'mods', name));
+        }
         requireStopped();
         for (const item of targets) {
             move(item.gameFile, item.gameFile + '.spotify-radio-original', moved);
@@ -244,6 +250,7 @@ async function main() {
         }
         for (const name of files) {
             const destination = path.join(mods, name);
+            if (name === config && !manifest.mods[name]) continue;
             fs.copyFileSync(path.join(packageRoot, 'mods', name), destination, fs.constants.COPYFILE_EXCL);
             installed.push(destination);
         }

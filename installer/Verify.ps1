@@ -71,7 +71,8 @@ try {
         Remove-Item -LiteralPath "$mods/ViceHook.dll"
         RunEngine 'uninstall' $root $null
         if ((Compare-Object $original ($paths | ForEach-Object { Digest (Join-Path $game $_) })) -or
-            (Digest "$mods/OtherMod.asi") -ne $other -or (Get-ChildItem $mods -Name) -ne 'OtherMod.asi') {
+            (Digest "$mods/OtherMod.asi") -ne $other -or (Digest "$mods/SpotifyRadio.ini") -ne $ini -or
+            (Compare-Object @('OtherMod.asi', 'SpotifyRadio.ini') @(Get-ChildItem $mods -Name))) {
             throw 'Uninstall did not preserve the independent mod and original resources.'
         }
         Write-Host "Verified $kind layout."

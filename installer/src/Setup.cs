@@ -17,8 +17,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyProduct("Spotify Radio Installer")]
 [assembly: AssemblyTitle("Spotify Radio Installer")]
-[assembly: AssemblyVersion("1.1.3.0")]
-[assembly: AssemblyInformationalVersion("1.1.3-experimental")]
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyInformationalVersion("2.0.0-rc.1-development")]
 
 sealed class Engine : IDisposable
 {
@@ -605,7 +605,7 @@ sealed class Setup : Form
             switch (action) {
                 case "install": status.Text = T("Installed. Configure Spotify audio before opening LARP.", "Instalado. Configura el audio de Spotify antes de abrir LARP."); break;
                 case "update": status.Text = T("Updated. Your configuration was preserved.", "Actualizado. Se conservó tu configuración."); break;
-                case "uninstall": status.Text = T("Uninstalled. Original game resources were restored.", "Desinstalado. Se restauraron los recursos originales."); break;
+                case "uninstall": status.Text = T("Uninstalled. Original game resources were restored. Personal settings were kept.", "Desinstalado. Se restauraron los recursos originales y se conservó la configuración personal."); break;
                 default:
                     RememberPreview(result);
                     bool heard = MessageBox.Show(this,
