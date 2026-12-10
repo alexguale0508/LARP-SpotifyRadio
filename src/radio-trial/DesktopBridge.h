@@ -64,6 +64,22 @@ DesktopBridge* startDesktop() {
     return nullptr;
 }
 
+struct NotificationSettings {
+    bool station;
+    bool track;
+
+    static NotificationSettings load() {
+        const auto directory = moduleDirectory(radioModule);
+        if (directory.empty()) return {};
+        const auto file = directory + L"SpotifyRadio.ini";
+        const auto read = [&](const wchar_t* key, int fallback) {
+            return GetPrivateProfileIntW(L"UI", key, fallback, file.c_str()) == 1;
+        };
+        const bool legacy = read(L"ShowInGameNotifications", 0);
+        return {read(L"StationNotifications", legacy), read(L"TrackNotifications", legacy)};
+    }
+};
+
 void showNowPlaying(const DesktopBridge& bridge, LONG& previous) {
     const LONG sequence = bridge.sequence;
     if (!sequence || (sequence & 1) || sequence == previous) return;

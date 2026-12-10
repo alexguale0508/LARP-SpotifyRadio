@@ -21,6 +21,7 @@ __declspec(dllimport) void logLine(const char*);
 __declspec(dllimport) void showNotification(const char*);
 }
 
+#include "../spatial-radio/ModuleDirectory.h"
 #include "DesktopBridge.h"
 #include "../spatial-radio/VehiclePosition.h"
 #include "../spatial-radio/SpatialSettings.h"
@@ -415,6 +416,7 @@ void trial() {
     auto* bridge = startDesktop();
     metadata_preview::desktop.store(bridge, std::memory_order_release);
     if (!bridge) logLine("[RadioTrial] Spotify desktop audio is unavailable.");
+    const auto notifications = NotificationSettings::load();
     if (bridge && pause_signal::supported(base)) {
         try {
             std::thread(pause_signal::run, base, bridge).detach();
@@ -482,12 +484,12 @@ void trial() {
             const bool active = gain.left > 0 || gain.right > 0;
             InterlockedExchange(&bridge->active, active ? 1 : 0);
             InterlockedExchange64(&bridge->tick, static_cast<LONG64>(GetTickCount64()));
-            if (active) showNowPlaying(*bridge, displayedSequence);
-            else if (!selected) displayedSequence = 0;
+            if (notifications.track && selected && active) showNowPlaying(*bridge, displayedSequence);
+            if (!selected) displayedSequence = 0;
         }
         if (selected && !wasSelected) {
             logLine("[RadioTrial] Confirmed selection: spotify_radio.");
-            showNotification("Spotify Radio");
+            if (notifications.station) showNotification("Spotify Radio");
         } else if (!selected && wasSelected) {
             logLine("[RadioTrial] Left spotify_radio.");
         }
