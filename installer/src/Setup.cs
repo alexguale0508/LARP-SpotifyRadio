@@ -23,11 +23,11 @@ using Microsoft.Win32;
 sealed class Engine : IDisposable
 {
     static readonly string[] Payload = {
-        "node.exe", "NODE-LICENSE.txt", "engine/Install.mjs", "engine/LICENSE", "engine/README.txt",
+        "node.exe", "NODE-LICENSE.txt", "VISE-LICENSE.txt", "engine/Install.mjs", "engine/LICENSE", "engine/README.txt",
         "engine/audio-check.exe", "engine/audio-setup.mjs",
         "engine/assets/SpotifyRadio.rgb", "engine/mods/SpotifyRadio.ini",
         "engine/mods/SpotifyRadioMetadata.exe", "engine/mods/SpotifySpatialAudio.exe",
-        "engine/mods/zSpotifyRadioTrial.dll", "engine/tools/prepare-wktt-logo.mjs", "engine/tools/reencode-chunk.mjs"
+        "engine/mods/zSpotifyRadioTrial.dll", "engine/mods/SpotifyRadioVise.asi", "engine/tools/setup-transaction.mjs", "engine/tools/prepare-wktt-logo.mjs", "engine/tools/reencode-chunk.mjs"
     };
     string directory;
 
@@ -95,7 +95,7 @@ sealed class Engine : IDisposable
         using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SpotifyRadio.Payload"))
         using (var zip = new ZipArchive(stream, ZipArchiveMode.Read)) {
             var text = new StringBuilder();
-            foreach (string name in new[]{"engine/LICENSE", "NODE-LICENSE.txt"}) {
+            foreach (string name in new[]{"engine/LICENSE", "NODE-LICENSE.txt", "VISE-LICENSE.txt"}) {
                 var entry = zip.GetEntry(name) ?? zip.GetEntry(name.Replace('/', '\\'));
                 using (var reader = new StreamReader(entry.Open(), Encoding.UTF8))
                     text.AppendLine(name).AppendLine().AppendLine(reader.ReadToEnd()).AppendLine();
@@ -127,6 +127,9 @@ sealed class Layout
     public string game { get; set; }
     public bool installed { get; set; }
     public bool viceHook { get; set; }
+    public bool vise { get; set; }
+    public bool pending { get; set; }
+    public string loader { get; set; }
 }
 
 sealed class Setup : Form
@@ -330,7 +333,7 @@ sealed class Setup : Form
         browseGame.Click += (sender, e) => { var chosen = Browse(game.Text); if (chosen != null) game.Text = chosen; };
         detect.Click += async (sender, e) => await Detect();
         install.Click += async (sender, e) => await Operate("install");
-        update.Click += async (sender, e) => await Operate("update");
+        update.Click += async (sender, e) => await Operate(layout != null && layout.pending ? "recover" : "update");
         uninstall.Click += async (sender, e) => await Operate("uninstall");
         mixer.Click += (sender, e) => {
             try { Process.Start("ms-settings:apps-volume"); }
@@ -352,7 +355,7 @@ sealed class Setup : Form
         browse.Text = browseGame.Text = T("Browse…", "Examinar…");
         detect.Text = T("Detect", "Detectar");
         install.Text = T("Install", "Instalar");
-        update.Text = T("Update", "Actualizar");
+        update.Text = layout != null && layout.pending ? T("Recover", "Recuperar") : T("Update", "Actualizar");
         uninstall.Text = T("Uninstall", "Desinstalar");
         audioTitle.Text = T("Spotify audio", "Audio de Spotify");
         audioGuide.Text = T(
@@ -376,9 +379,10 @@ sealed class Setup : Form
             language.Enabled = mixer.Enabled = !busy;
         game.Enabled = browseGame.Enabled = !busy && (layout == null || !layout.installed);
         bool ready = !busy && layout != null;
-        install.Enabled = ready && !layout.installed && layout.viceHook;
-        update.Enabled = ready && layout.installed && layout.viceHook;
-        uninstall.Enabled = confirm.Enabled = verify.Enabled = ready && layout.installed;
+        install.Enabled = ready && !layout.pending && !layout.installed && (layout.viceHook || layout.vise);
+        update.Enabled = ready && (layout.pending || (layout.installed && (layout.viceHook || layout.vise)));
+        update.Text = ready && layout.pending ? T("Recover", "Recuperar") : T("Update", "Actualizar");
+        uninstall.Enabled = confirm.Enabled = verify.Enabled = ready && layout.installed && !layout.pending;
         setupAudio.Enabled = diagnose.Enabled = ready;
         foreach (var button in new[]{install, update}) {
             button.BackColor = button.Enabled ? Green : Card;
@@ -391,10 +395,10 @@ sealed class Setup : Form
             state.ForeColor = Muted;
             return;
         }
-        state.ForeColor = layout.viceHook ? Green : Warning;
+        state.ForeColor = layout.viceHook || layout.vise ? Green : Warning;
         var folder = Same(layout.mods, Path.Combine(layout.root, "bin", "mods")) ? Path.Combine("bin", "mods") : "mods";
         state.Text = folder + "   ·   " +
-            (layout.viceHook ? T("ViceHook found", "ViceHook detectado") : T("ViceHook missing", "Falta ViceHook")) +
+            (layout.vise ? T("VISE found", "VISE detectado") : layout.viceHook ? T("ViceHook found", "ViceHook detectado") : T("Mod loader missing", "Falta el cargador de mods")) +
             "   ·   " + (layout.installed ? T("Spotify Radio installed", "Spotify Radio instalado")
                                          : T("Spotify Radio absent", "Spotify Radio sin instalar"));
     }
@@ -429,10 +433,10 @@ sealed class Setup : Form
         if (String.IsNullOrWhiteSpace(input) || !Directory.Exists(input)) return null;
         var folder = new DirectoryInfo(input);
         if (Same(folder.Name, "mods") && folder.Parent != null) folder = folder.Parent;
-        if (Same(folder.Name, "bin") && folder.Parent != null && RunnerIdentity.HasLarp(folder.FullName))
+        if (Same(folder.Name, "bin") && folder.Parent != null && RunnerIdentity.HasRunner(folder.FullName))
             folder = folder.Parent;
-        return RunnerIdentity.HasLarp(folder.FullName) ||
-               RunnerIdentity.HasLarp(Path.Combine(folder.FullName, "bin")) ? folder.FullName : null;
+        return RunnerIdentity.HasRunner(folder.FullName) ||
+               RunnerIdentity.HasRunner(Path.Combine(folder.FullName, "bin")) ? folder.FullName : null;
     }
 
     static void ReadRegisteredRoots(List<string> candidates)
@@ -475,7 +479,7 @@ sealed class Setup : Form
         foreach (var drive in DriveInfo.GetDrives())
             if (drive.DriveType == DriveType.Fixed) places.Add(Path.Combine(drive.Name, "Games"));
         foreach (var place in places.Where(Directory.Exists))
-            try { candidates.AddRange(Directory.EnumerateDirectories(place, "Larp*").Take(40)); }
+            try { candidates.AddRange(Directory.EnumerateDirectories(place).Where(folder => Regex.IsMatch(Path.GetFileName(folder), "^(larp|vodka|vise)", RegexOptions.IgnoreCase)).Take(60)); }
             catch (IOException) {} catch (UnauthorizedAccessException) {}
         return candidates.Select(FindRoot).Where(value => value != null).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
     }
@@ -572,16 +576,16 @@ sealed class Setup : Form
         root.Text = layout.root;
         if (layout.installed || !manualGame) game.Text = layout.game ?? "";
         changing = false;
-        if (report) status.Text = layout.viceHook
+        if (report) status.Text = layout.viceHook || layout.vise
             ? T("Installation detected.", "Instalación detectada.")
-            : T("Install ViceHook before installing or updating the mod.", "Instala ViceHook antes de instalar o actualizar el mod.");
+            : T("Install a compatible loader before installing or updating the mod.", "Instala un cargador compatible antes de instalar o actualizar el mod.");
     }
 
     async Task Operate(string action)
     {
         if (busy || layout == null) return;
         if (action == "uninstall" && MessageBox.Show(this,
-            T("Remove Spotify Radio and restore the original game resources?", "¿Desinstalar Spotify Radio y restaurar los recursos originales?"),
+            T("Remove Spotify Radio? Original resources are restored when the last runner is removed.", "¿Desinstalar Spotify Radio? Los recursos originales se restauran al quitar el último runner."),
             uninstall.Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         if (action == "audio" && MessageBox.Show(this,
             T("Confirm only if Spotify is playing on a separate output that you cannot physically hear.",
@@ -604,8 +608,9 @@ sealed class Setup : Form
             await LoadLayout(false);
             switch (action) {
                 case "install": status.Text = T("Installed. Configure Spotify audio before opening LARP.", "Instalado. Configura el audio de Spotify antes de abrir LARP."); break;
+                case "recover": status.Text = T("Recovery complete.", "Recuperación completada."); break;
                 case "update": status.Text = T("Updated. Your configuration was preserved.", "Actualizado. Se conservó tu configuración."); break;
-                case "uninstall": status.Text = T("Uninstalled. Original game resources were restored. Personal settings were kept.", "Desinstalado. Se restauraron los recursos originales y se conservó la configuración personal."); break;
+                case "uninstall": status.Text = T("Uninstalled. Personal settings were kept.", "Desinstalado. Se conservó la configuración personal."); break;
                 default:
                     RememberPreview(result);
                     bool heard = MessageBox.Show(this,

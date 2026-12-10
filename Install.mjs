@@ -8,32 +8,25 @@ import { prepareWkttLogo } from './tools/prepare-wktt-logo.mjs';
 import { reencodeChunk } from './tools/reencode-chunk.mjs';
 
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
+import { SetupTransaction, withLock, readJson, digest as hash, exists, check as assert } from './tools/setup-transaction.mjs';
+
 const legacyPlugin = 'SpotifyRadioTrial.dll';
 const plugin = 'zSpotifyRadioTrial.dll';
 const helpers = ['SpotifySpatialAudio.exe', 'SpotifyRadioMetadata.exe'];
-const files = [plugin, ...helpers, 'SpotifyRadio.ini'];
+const visePlugin = 'SpotifyRadioVise.asi';
 const config = 'SpotifyRadio.ini';
 const logs = ['SpotifyRadioDesktop.log', 'SpotifySpatialAudio.log'];
 const resources = [
     ['data.rpf', 'e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c'],
     ['data/ttdb/ui/ttdb_ui.ttpf', 'dc983ed7f6b78d1693fa5757f17c03bafb790e851594fdf4d412579b61d867f6'],
 ];
-const exists = filename => fs.existsSync(filename);
-const assert = (condition, message) => { if (!condition) throw new Error(message); };
-
-async function hash(filename) {
-    const digest = createHash('sha256');
-    for await (const bytes of fs.createReadStream(filename)) digest.update(bytes);
-    return digest.digest('hex');
-}
-
 function requireStopped() {
     if (process.platform !== 'win32') throw new Error('This package requires Windows.');
-    const list = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    const list = spawnSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
         'Get-Process -ErrorAction Stop | ForEach-Object { $_.ProcessName; if ($_.Path) { ([Diagnostics.FileVersionInfo]::GetVersionInfo($_.Path)).OriginalFilename -replace "[.]exe$", "" } }'], {encoding: 'utf8', windowsHide: true});
     assert(list.status === 0, 'Unable to check running programs.');
     const active = list.stdout.split(/\r?\n/).map(name => name.trim()).filter(name =>
-        /^(?:larp(?!gpufixer$)\S*|game_scarlett\S*|SpotifySpatialAudio|SpotifyRadioMetadata)$/i.test(name));
+        /^(?:larp(?!gpufixer$)\S*|vodka\S*|game_scarlett\S*|SpotifySpatialAudio|SpotifyRadioMetadata)$/i.test(name));
     assert(!active.length, 'Setup stopped before making changes. Close LARP and wait for the Spotify Radio helpers to exit. ' +
         'Keep Spotify desktop open for the audio command. Running: ' + [...new Set(active)].join(', ') + '.');
 }
@@ -61,222 +54,317 @@ function prepareName(original, stage) {
     } finally { fs.closeSync(out); }
 }
 
-function checkOtherModFolders(larp, mods) {
-    const folders = [path.join(larp, 'mods'), path.join(larp, 'bin', 'mods')];
-    if (process.env.LOCALAPPDATA) folders.push(path.join(process.env.LOCALAPPDATA, 'larp', 'mods'));
-    const primary = fs.realpathSync(mods).toLowerCase();
-    for (const folder of folders) {
-        if (!exists(folder) || fs.realpathSync(folder).toLowerCase() === primary) continue;
-        assert([legacyPlugin, plugin].every(name => !exists(path.join(folder, name))),
-            'Another LARP mods folder contains Spotify Radio. Remove that duplicate separately: ' + folder);
-    }
-}
+const ownerFile = game => path.join(game, 'SpotifyRadio-game.json');
+const pendingFile = root => path.join(root, 'SpotifyRadio-pending-game.json');
+const key = filename => filename.toLowerCase();
+const readGamePath = root => {
+    const file = path.join(root, 'game-dir.txt');
+    return exists(file) ? fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim() : '';
+};
+const nameFor = loader => loader === 'vise' ? visePlugin : plugin;
 
-function installationLayout(argument) {
-    const selected = fs.realpathSync(argument);
-    const root = path.basename(selected).toLowerCase() === 'bin' && exists(path.join(selected, 'larp.exe'))
-        ? path.dirname(selected) : selected;
+function installations(root) {
     const bin = path.join(root, 'bin');
-    const locations = [root, bin].map(folder => ({
-        journal: path.join(folder, 'SpotifyRadio-install.json'),
-        mods: path.join(folder, 'mods'),
-    }));
-    const installed = locations.filter(location => exists(location.journal));
-    assert(installed.length <= 1, 'Multiple Spotify Radio installation manifests found. Resolve the duplicate before continuing.');
-    if (installed.length) {
-        const location = installed[0];
-        const manifest = JSON.parse(fs.readFileSync(location.journal, 'utf8'));
-        if (manifest.modsFolder !== undefined) {
-            assert(['mods', 'bin/mods'].includes(manifest.modsFolder), 'Unsupported mods folder in the installation manifest.');
-            location.mods = path.join(root, manifest.modsFolder);
-        }
-        return {root, ...location};
-    }
-    const eligible = exists(path.join(bin, 'larp.exe')) || exists(path.join(bin, 'mods', 'ViceHook.dll'))
-        ? locations : locations.slice(0, 1);
-    const chosen = eligible.find(location => exists(path.join(location.mods, 'ViceHook.dll'))) ?? locations[0];
-    return {root, mods: chosen.mods, journal: locations[0].journal};
+    const vice = [path.join(root, 'mods'), path.join(bin, 'mods')];
+    const vise = [path.join(bin, 'vise'), path.join(root, 'vise')];
+    const choice = vice.find(folder => exists(path.join(folder, 'ViceHook.dll')));
+    const viseDirectory = vise.find(folder => exists(path.join(folder, 'vise_core.dll')));
+    return {vice, choice, viseDirectory,
+        allowed: [...vice, ...vise.map(folder => path.join(folder, 'plugins'))]};
 }
 
-async function update(larp, mods, journal) {
-    assert(exists(journal), 'No managed Spotify Radio installation found. Use install for a clean installation.');
-    checkOtherModFolders(larp, mods);
-    assert(!exists(path.join(mods, 'SpotifyAudioRouteRecovery.ini')),
-        'Restore the pending Spotify audio route before updating.');
-    const manifest = JSON.parse(fs.readFileSync(journal, 'utf8'));
-    const oldPlugin = manifest.mods?.[plugin] ? plugin : legacyPlugin;
-    assert(manifest.mods?.[oldPlugin], 'Installation manifest does not identify Spotify Radio.');
-    const alternatePlugin = oldPlugin === plugin ? legacyPlugin : plugin;
-    assert(!exists(path.join(mods, alternatePlugin)), 'Both DLL filenames are present. Review the extra copy before updating.');
-    const outgoing = [oldPlugin, ...helpers];
-    for (const name of outgoing) {
-        assert(await hash(path.join(mods, name)) === manifest.mods[name], 'Installed file was changed: ' + name);
-    }
-    const newManifest = {...manifest, mods: {...manifest.mods}};
-    delete newManifest.mods[legacyPlugin];
-    const incoming = [plugin, ...helpers];
-    for (const name of incoming) newManifest.mods[name] = await hash(path.join(packageRoot, 'mods', name));
-    requireStopped();
+export function installationLayout(argument) {
+    const selected = fs.realpathSync(argument);
+    const base = path.basename(selected).toLowerCase();
+    const root = base === 'bin' ? path.dirname(selected) : selected;
+    const options = installations(root);
+    const journals = ['', 'bin'].map(folder => path.join(root, folder, 'SpotifyRadio-install.json'));
+    const found = journals.filter(exists);
+    assert(found.length <= 1, 'Multiple Spotify Radio installation manifests found.');
+    const journal = found[0] ?? journals[0];
+    const manifest = found.length ? readJson(journal) : null;
+    const loader = manifest?.loader ?? (options.choice || !options.viseDirectory ? 'vicehook' : 'vise');
+    assert(['vicehook','vise'].includes(loader), 'Unknown mod loader in the installation manifest.');
+    const mods = manifest?.modsFolder !== undefined ? path.resolve(root, manifest.modsFolder) :
+        manifest ? path.join(path.dirname(journal), 'mods') :
+        (loader === 'vise' ? path.join(options.viseDirectory, 'plugins') : options.choice ?? options.vice[0]);
+    assert(options.allowed.includes(mods), 'Unsupported mods folder in the installation manifest.');
+    const viceHook = exists(path.join(mods, 'ViceHook.dll'));
+    const vise = loader === 'vise' && exists(path.join(path.dirname(mods), 'vise_core.dll'));
+    const pending = exists(pendingFile(root)) ? readJson(pendingFile(root)).game : '';
+    return {root, options, mods, journal, manifest, loader, viceHook, vise, pending};
+}
 
-    const staging = fs.mkdtempSync(path.join(larp, '.spotify-radio-update-'));
-    const moved = [];
-    let cleanupAllowed = true;
-    try {
-        for (const name of incoming) fs.copyFileSync(path.join(packageRoot, 'mods', name), path.join(staging, name));
-        fs.writeFileSync(path.join(staging, 'next.json'), JSON.stringify(newManifest, null, 2), {flag: 'wx'});
-        for (const name of outgoing) move(path.join(mods, name), path.join(staging, name + '.old'), moved);
-        for (const name of incoming) move(path.join(staging, name), path.join(mods, name), moved);
-        move(journal, path.join(staging, 'previous.json'), moved);
-        move(path.join(staging, 'next.json'), journal, moved);
-    } catch (error) {
-        cleanupAllowed = false;
-        rollback(moved);
-        cleanupAllowed = true;
-        throw error;
-    } finally {
-        if (cleanupAllowed) {
-            for (const name of [...incoming, ...outgoing.map(name => name + '.old'), 'next.json', 'previous.json']) {
-                const file = path.join(staging, name);
-                if (exists(file)) fs.unlinkSync(file);
-            }
-            fs.rmdirSync(staging);
-        }
+function verifyLayout(layout) {
+    const {root, mods, options} = layout;
+    for (const folder of options.allowed) {
+        if (key(folder) === key(mods) || !exists(folder)) continue;
+        for (const file of [legacyPlugin, plugin, visePlugin])
+            assert(!exists(path.join(folder, file)), 'Another loader contains Spotify Radio: ' + folder);
     }
-    console.log('Updated Spotify Radio and preserved your settings.');
+    assert(!exists(path.join(mods, 'SpotifyAudioRouteRecovery.ini')), 'Restore the pending media output route before continuing.');
+    if (exists(mods)) assert(key(fs.realpathSync(mods)) === key(mods), 'Redirected mods folder in ' + root);
+}
+
+function gameFiles(game, resourceList) {
+    return resourceList.map(([name, original]) => ({
+        name, original, file: path.join(game, ...name.split('/')),
+        backup: path.join(game, ...name.split('/')) + '.spotify-radio-original',
+    }));
+}
+
+async function verifyPatched(targets, patched) {
+    for (const item of targets) {
+        assert(exists(item.backup) && await hash(item.backup) === item.original, 'Original backup is missing or has changed: ' + item.backup);
+        assert(exists(item.file) && await hash(item.file) === patched?.[item.name], 'Game resource was changed after installation: ' + item.file);
+    }
+}
+
+function validateOwners(shared) {
+    assert(shared?.version === 1 && Array.isArray(shared.owners) && shared.owners.length &&
+        shared.owners.every(owner => typeof owner === 'string' && path.isAbsolute(owner)) &&
+        new Set(shared.owners.map(key)).size === shared.owners.length, 'Invalid shared game manifest.');
+    return shared;
+}
+
+async function storeJson(transaction, filename, value, preparations) {
+    const stage = transaction.stage(filename);
+    if (exists(filename)) transaction.move(filename, transaction.hold(filename), await hash(filename));
+    const content = JSON.stringify(value, null, 2) + '\n';
+    preparations.push(() => fs.writeFileSync(stage, content, {flag: 'wx'}));
+    return {stage, content};
+}
+
+async function verifiedFiles(mods, manifest, names, allowMissing) {
+    const checked = {};
+    for (const name of names) {
+        const file = path.join(mods, name);
+        assert(manifest.mods?.[name], 'Installation manifest does not identify ' + name);
+        if (!exists(file) && allowMissing) continue;
+        const actual = await hash(file);
+        assert(actual === manifest.mods[name], 'Installed file was changed: ' + name);
+        checked[name] = actual;
+    }
+    return checked;
+}
+
+export async function runSetup(action, layout, game, {
+    payload = packageRoot, resourceList = resources, beforeCommit = requireStopped,
+    patchResource = (item, stage) => item.name === 'data.rpf'
+        ? prepareName(item.file, stage)
+        : prepareWkttLogo(item.file, path.join(payload, 'assets', 'SpotifyRadio.rgb'), stage),
+} = {}) {
+    const {root, mods, journal, manifest, loader, viceHook, vise} = layout;
+    const transaction = new SetupTransaction(root, game);
+    const preparations = [];
+    let finalize = () => {};
+    const pluginName = nameFor(loader);
+    const installedPlugin = manifest?.mods?.[legacyPlugin] ? legacyPlugin : pluginName;
+    verifyLayout(layout);
+    if (action !== 'uninstall') assert(viceHook || vise, 'ViceHook or VISE was not found for this runner.');
+    if (action === 'install') assert(!manifest, 'Spotify Radio is already installed here.');
+    else assert(manifest, 'No managed Spotify Radio installation found.');
+    const targets = game ? gameFiles(game, resourceList) : [];
+    const sharedFile = game && ownerFile(game);
+    const shared = sharedFile && exists(sharedFile) ? validateOwners(readJson(sharedFile)) : null;
+    const patched = {};
+    const addJson = async (file, value) => {
+        const data = await storeJson(transaction, file, value, preparations);
+        transaction.move(data.stage, file, hashText(data.content));
+    };
+    if (action === 'install') {
+        assert(game, 'Select the game resources folder.');
+        if (shared) {
+            assert(!shared.owners.map(key).includes(key(root)), 'This runner already owns the game resource patch.');
+            await verifyPatched(targets, shared.patched);
+            Object.assign(patched, shared.patched);
+        } else {
+            for (const item of targets) {
+                assert(!exists(item.backup), 'An unregistered Spotify Radio backup already exists: ' + item.backup);
+                assert(await hash(item.file) === item.original, 'Unsupported or modified game resource: ' + item.file);
+            }
+        }
+        for (const name of [legacyPlugin, plugin, visePlugin, ...helpers, ...logs])
+            assert(!exists(path.join(mods, name)), 'Previous Spotify Radio file in mods: ' + name);
+        if (!exists(mods)) fs.mkdirSync(mods);
+        const hashes = {};
+        if (!shared) {
+            const stages = targets.map(item => [item, transaction.stage(item.file)]);
+            console.log('@stage:resources');
+            finalize = async () => {
+                for (const [item, stage] of stages) {
+                    await patchResource(item, stage);
+                    patched[item.name] = await hash(stage);
+                    transaction.move(item.file, item.backup, item.original);
+                    transaction.move(stage, item.file, patched[item.name]);
+                }
+            };
+        }
+        const queue = await stageBinaries(transaction, mods, [pluginName, ...helpers, config], payload, hashes, preparations);
+        const state = {version: 2, loader, game, modsFolder: path.relative(root, mods).split(path.sep).join('/'),
+            mods: hashes, patched, shared: true};
+        // Register staging paths before patching either large resource.
+        const ownerStage = transaction.stage(sharedFile), runnerStage = transaction.stage(journal);
+        await transaction.execute(async () => {
+            await finalize();
+            queue();
+            if (shared) transaction.move(sharedFile, transaction.hold(sharedFile), await hash(sharedFile));
+            await stageJson(transaction, ownerStage, sharedFile,
+                {version: 1, owners: [...(shared?.owners ?? []), root], patched});
+            await stageJson(transaction, runnerStage, journal, state);
+            for (const prepare of preparations) await prepare();
+        }, beforeCommit);
+        return 'Installed Spotify Radio.';
+    }
+    if (manifest.shared) {
+        assert(shared?.owners.map(key).includes(key(root)), 'Shared game manifest does not identify this runner.');
+        if (action === 'uninstall') await verifyPatched(targets, shared.patched);
+    } else if (action === 'uninstall') {
+        assert(!shared, 'The legacy runner is not registered with this shared game patch.');
+        await verifyPatched(targets, manifest.patched);
+    }
+    const old = await verifiedFiles(mods, manifest, [installedPlugin, ...helpers], action === 'uninstall');
+    if (action === 'update') {
+        assert(installedPlugin === pluginName || !exists(path.join(mods, pluginName)), 'Another Spotify Radio binary already exists.');
+        const replaced = {...manifest, loader, mods: {...manifest.mods}};
+        delete replaced.mods[legacyPlugin];
+        for (const [name, sha] of Object.entries(old)) {
+            const file = path.join(mods, name);
+            transaction.move(file, transaction.hold(file), sha);
+        }
+        const queue = await stageBinaries(transaction, mods, [pluginName, ...helpers], payload, replaced.mods, preparations);
+        queue();
+        if (!manifest.shared && !shared && targets.length && targets.every(item => exists(item.backup) && exists(item.file))) {
+            await verifyPatched(targets, manifest.patched);
+            await addJson(sharedFile, {version: 1, owners: [root], patched: manifest.patched});
+            replaced.shared = true;
+            replaced.version = 2;
+        }
+        await addJson(journal, replaced);
+        await transaction.execute(async () => {
+            for (const prepare of preparations) await prepare();
+        }, beforeCommit);
+        return 'Updated Spotify Radio and preserved your settings.';
+    }
+    const keep = shared ? shared.owners.filter(owner => key(owner) !== key(root)) : [];
+    if (keep.length) {
+        await addJson(sharedFile, {...shared, owners: keep});
+    } else {
+        for (const item of targets) {
+            transaction.move(item.file, transaction.hold(item.file), (shared?.patched ?? manifest.patched)[item.name]);
+            transaction.move(item.backup, item.file, item.original);
+        }
+        if (shared) transaction.move(sharedFile, transaction.hold(sharedFile), await hash(sharedFile));
+    }
+    for (const [name, sha] of Object.entries(old)) {
+        const file = path.join(mods, name);
+        transaction.move(file, transaction.hold(file), sha);
+    }
+    for (const name of [config, ...logs]) {
+        const file = path.join(mods, name);
+        if (!exists(file)) continue;
+        const sha = await hash(file);
+        if (name !== config || sha === manifest.mods?.[config]) transaction.move(file, transaction.hold(file), sha);
+    }
+    transaction.move(journal, transaction.hold(journal), await hash(journal));
+    await transaction.execute(async () => {
+        for (const prepare of preparations) await prepare();
+    }, beforeCommit);
+    return keep.length ? 'Uninstalled. The game patch is still used by another runner.' : 'Uninstalled. Restored both original game resources.';
+}
+
+async function stageBinaries(transaction, mods, names, payload, hashes, preparations) {
+    const staged = [];
+    for (const name of names) {
+        const file = path.join(mods, name);
+        if (name === config && exists(file)) continue;
+        const source = path.join(payload, 'mods', name);
+        const stage = transaction.stage(file);
+        hashes[name] = await hash(source);
+        staged.push({stage, file, hash: hashes[name]});
+        preparations.push(() => fs.copyFileSync(source, stage, fs.constants.COPYFILE_EXCL));
+    }
+    return () => staged.forEach(item => transaction.move(item.stage, item.file, item.hash));
+}
+
+function hashText(content) { return createHash('sha256').update(content).digest('hex'); }
+
+async function stageJson(transaction, stage, file, value) {
+    const content = JSON.stringify(value, null, 2) + '\n';
+    fs.writeFileSync(stage, content, {flag: 'wx'});
+    transaction.move(stage, file, hashText(content));
+}
+
+async function audioTool() {
+    const source = exists(path.join(packageRoot, 'audio-setup.mjs')) ? './audio-setup.mjs' : './installer/src/audio-setup.mjs';
+    return import(source);
 }
 
 async function main() {
-    const [action, larpArg = '.', gameArg] = process.argv.slice(2);
-    assert(['install', 'update', 'audio', 'uninstall'].includes(action),
-        'Usage: node Install.mjs install|update|audio|uninstall <LARP folder> [game folder]');
+    const [action, argument = '.', gameArg] = process.argv.slice(2);
+    assert(['install', 'update', 'uninstall', 'status', 'recover', 'audio', 'verify-audio', 'scan-audio', 'diagnose'].includes(action),
+        'Usage: node Install.mjs install|update|uninstall|recover|status|audio <runner folder> [game folder]');
+    const layout = installationLayout(argument);
+    const {root, mods, journal, manifest, loader, viceHook, vise, pending} = layout;
+    if (action === 'status') {
+        console.log(JSON.stringify({root, mods, loader, viceHook, vise, installed: Boolean(manifest),
+            game: pending || manifest?.game || readGamePath(root),
+            pending: Boolean(pending || exists(path.join(root, 'SpotifyRadio-transaction.json')))}));
+        return;
+    }
+    if (action === 'diagnose') {
+        const {collectDiagnostics} = await audioTool();
+        console.log(JSON.stringify(collectDiagnostics(packageRoot, root, mods, journal), null, 2));
+        return;
+    }
+    if (action === 'scan-audio') {
+        const {runAudioCheck} = await audioTool();
+        const probe = runAudioCheck(packageRoot, mods, '--inventory');
+        if (probe.stdout) console.log(probe.stdout.trim());
+        assert(probe.status === 0, probe.error?.message ?? 'Could not inspect Windows audio.');
+        return;
+    }
     requireStopped();
-    const {root: larp, mods, journal} = installationLayout(larpArg);
-    if (action === 'install' || action === 'update') {
-        const viceHook = path.join(mods, 'ViceHook.dll');
-        assert(exists(viceHook), 'ViceHook.dll was not found at: ' + viceHook +
-            '. Select the LARP folder that contains this mods folder.');
-    }
-    if (action === 'update') return update(larp, mods, journal);
-    if (action === 'audio') {
-        assert(exists(journal), 'Install Spotify Radio first.');
-        assert(!exists(path.join(mods, 'SpotifyAudioRouteRecovery.ini')),
-            'Restore the pending Spotify route before choosing another one.');
-        const helper = path.join(mods, 'SpotifySpatialAudio.exe');
-        const manifest = JSON.parse(fs.readFileSync(journal, 'utf8'));
-        assert(await hash(helper) === manifest.mods['SpotifySpatialAudio.exe'], 'Installed audio helper was changed.');
-        requireStopped();
-        const result = spawnSync(helper, ['--confirm-silent-route'], {windowsHide: true});
-        const log = path.join(mods, 'SpotifySpatialAudio.log');
-        if (exists(log)) console.log(fs.readFileSync(log, 'utf8').trim());
-        assert(result.status === 0, result.error?.message ?? 'Could not confirm the Spotify output. See README.txt.');
-        return;
-    }
-    if (action === 'uninstall') {
-        assert(exists(journal), 'Installation manifest missing.');
-        assert(!exists(path.join(mods, 'SpotifyAudioRouteRecovery.ini')),
-            'Spotify route restoration is pending. Start Spotify and allow the mod to recover its saved route first.');
-        const manifest = JSON.parse(fs.readFileSync(journal, 'utf8'));
-        const installedPlugin = manifest.mods?.[plugin] ? plugin : legacyPlugin;
-        assert(manifest.mods?.[installedPlugin], 'Installation manifest does not identify Spotify Radio.');
-        const installedFiles = [installedPlugin, ...helpers];
-        const settings = path.join(mods, config);
-        if (exists(settings) && await hash(settings) === manifest.mods?.[config]) installedFiles.push(config);
-        const game = fs.realpathSync(manifest.game);
-        const targets = resources.map(([name, original]) => ({
-            gameFile: path.join(game, name), name, original, patched: manifest.patched[name],
-        }));
-        for (const item of targets) {
-            assert(await hash(item.gameFile + '.spotify-radio-original') === item.original, 'Original backup is invalid.');
-            assert(await hash(item.gameFile) === item.patched, 'Game resource was changed after installation.');
-            assert(!exists(item.gameFile + '.spotify-radio-remove'), 'A previous uninstall transaction needs recovery.');
-        }
-        for (const name of [installedPlugin, ...helpers]) {
-            const installed = path.join(mods, name);
-            if (exists(installed)) assert(await hash(installed) === manifest.mods[name], 'Installed binary was changed.');
-        }
-        requireStopped();
-        const held = fs.mkdtempSync(path.join(larp, '.spotify-radio-remove-'));
-        const moved = [];
-        try {
-            for (const item of targets) {
-                move(item.gameFile, item.gameFile + '.spotify-radio-remove', moved);
-                move(item.gameFile + '.spotify-radio-original', item.gameFile, moved);
-                assert(await hash(item.gameFile) === item.original, 'Restored resource failed verification.');
+    console.log('@stage:checks');
+    await withLock(root, async () => {
+        if (await SetupTransaction.recover(root, null)) console.log('Recovered the previous runner transaction.');
+        const current = installationLayout(root);
+        const target = current.pending || current.manifest?.game || gameArg || readGamePath(root);
+        if (action === 'audio' || action === 'verify-audio') {
+            assert(!current.pending, 'Recover the previous setup operation first.');
+            assert(current.manifest, 'Install Spotify Radio first.');
+            const helper = path.join(current.mods, 'SpotifySpatialAudio.exe');
+            assert(await hash(helper) === current.manifest.mods['SpotifySpatialAudio.exe'], 'Installed audio helper was changed.');
+            if (exists(path.join(packageRoot, 'audio-check.exe'))) {
+                const {runAudioCheck} = await audioTool();
+                console.log('@stage:audio');
+                const result = runAudioCheck(packageRoot, current.mods, action === 'verify-audio' ? '--preview' : '--confirm');
+                if (result.stdout) console.log(result.stdout.trim());
+                assert(result.status === 0, result.error?.message ?? 'The Spotify audio check did not pass.');
+            } else {
+                assert(action === 'audio', 'The standalone audio preview is available in the graphical setup.');
+                const result = spawnSync(helper, ['--confirm-silent-route'], {windowsHide: true});
+                assert(result.status === 0, result.error?.message ?? 'Could not confirm the Spotify output.');
             }
-            for (const name of [...installedFiles, ...logs]) {
-                const source = path.join(mods, name);
-                if (exists(source)) move(source, path.join(held, name), moved);
+            return;
+        }
+        const game = target && exists(target) ? fs.realpathSync(target) : null;
+        assert(game || action === 'update' || action === 'recover', 'Select a valid game resources folder.');
+        assert(!current.pending || game, 'The game folder for the interrupted transaction is unavailable.');
+        const operation = async () => {
+            if (game && await SetupTransaction.recover(root, game)) {
+                console.log('Recovered the previous game transaction. Refresh the installation status.');
+                return;
             }
-            move(journal, path.join(held, 'install.json'), moved);
-        } catch (error) {
-            rollback(moved);
-            throw error;
-        }
-        for (const item of targets) fs.unlinkSync(item.gameFile + '.spotify-radio-remove');
-        for (const name of fs.readdirSync(held)) fs.unlinkSync(path.join(held, name));
-        fs.rmdirSync(held);
-        console.log('Uninstalled. Both original game resources were restored and verified.');
-        return;
-    }
-
-    assert(!exists(journal), 'Spotify Radio is already installed here.');
-    checkOtherModFolders(larp, mods);
-    const game = fs.realpathSync(gameArg ?? fs.readFileSync(path.join(larp, 'game-dir.txt'), 'utf8').trim());
-    const targets = resources.map(([name, original]) => ({gameFile: path.join(game, name), name, original}));
-    for (const item of targets) {
-        assert(await hash(item.gameFile) === item.original, 'Unsupported or modified game resource: ' + item.name);
-        assert(!exists(item.gameFile + '.spotify-radio-original') && !exists(item.gameFile + '.spotify-radio-stage'),
-            'A previous Spotify Radio resource transaction exists.');
-    }
-    for (const name of [legacyPlugin, ...files.filter(name => name !== config), ...logs, 'SpotifyAudioRouteRecovery.ini']) {
-        assert(!exists(path.join(mods, name)), 'Previous Spotify Radio file in mods: ' + name);
-    }
-    const manifest = {game, modsFolder: path.relative(larp, mods).split(path.sep).join('/'), patched: {}, mods: {}};
-    const moved = [], installed = [];
-    try {
-        prepareName(targets[0].gameFile, targets[0].gameFile + '.spotify-radio-stage');
-        prepareWkttLogo(targets[1].gameFile, path.join(packageRoot, 'assets', 'SpotifyRadio.rgb'),
-            targets[1].gameFile + '.spotify-radio-stage');
-        for (const item of targets) {
-            manifest.patched[item.name] = await hash(item.gameFile + '.spotify-radio-stage');
-        }
-        for (const name of files) {
-            const existingConfig = name === config && exists(path.join(mods, name));
-            if (!existingConfig) manifest.mods[name] = await hash(path.join(packageRoot, 'mods', name));
-        }
-        requireStopped();
-        for (const item of targets) {
-            move(item.gameFile, item.gameFile + '.spotify-radio-original', moved);
-            move(item.gameFile + '.spotify-radio-stage', item.gameFile, moved);
-        }
-        for (const name of files) {
-            const destination = path.join(mods, name);
-            if (name === config && !manifest.mods[name]) continue;
-            fs.copyFileSync(path.join(packageRoot, 'mods', name), destination, fs.constants.COPYFILE_EXCL);
-            installed.push(destination);
-        }
-        fs.writeFileSync(journal, JSON.stringify(manifest, null, 2), {flag: 'wx'});
-    } catch (error) {
-        for (const filename of installed) fs.unlinkSync(filename);
-        rollback(moved);
-        throw error;
-    } finally {
-        for (const item of targets) {
-            const stage = item.gameFile + '.spotify-radio-stage';
-            if (exists(stage)) fs.unlinkSync(stage);
-        }
-    }
-    console.log('Installed. Launch Spotify desktop and LARP to test the mod.');
+            if (current.pending && exists(pendingFile(root))) fs.unlinkSync(pendingFile(root));
+            if (action === 'recover') return;
+            console.log('@stage:' + (action === 'uninstall' ? 'restore' : 'files'));
+            console.log(await runSetup(action, installationLayout(root), game));
+        };
+        if (game && key(root) !== key(game)) await withLock(game, operation);
+        else await operation();
+    });
 }
 
-function move(from, to, transaction) {
-    assert(!exists(to), 'Destination exists: ' + to);
-    fs.renameSync(from, to);
-    transaction.push([from, to]);
-}
-
-function rollback(transaction) {
-    for (const [from, to] of transaction.reverse()) fs.renameSync(to, from);
-}
-
-main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url))
+    main().catch(error => { console.error(error.message); process.exitCode = 1; });
