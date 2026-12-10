@@ -20,6 +20,7 @@
 #include "SpatialProcessor.h"
 #include "FolderPlayer.h"
 #include "FolderControls.h"
+#include "RadioLifetime.h"
 
 using Microsoft::WRL::ComPtr;
 using Microsoft::WRL::RuntimeClass;
@@ -206,7 +207,7 @@ HRESULT openProcessCapture(DWORD pid, ComPtr<IAudioClient>& capture) {
     return status;
 }
 
-int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, HANDLE game, int& previousStatus,
+int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const RadioLifetime* game, int& previousStatus,
                       std::wstring& checkedSink, bool& sinkCaptures) {
     ComPtr<IMMDeviceEnumerator> devices;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
@@ -238,7 +239,7 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, HANDLE game
             const auto confirmed = routing.inspect(*devices.Get());
             if (sinkCaptures && confirmed.sessionsComplete && confirmed.sink == endpoints.sink &&
                 confirmed.otherProcess == endpoints.otherProcess && !confirmed.targetProcess &&
-                WaitForSingleObject(game, 0) == WAIT_TIMEOUT) {
+                game->alive()) {
                 routing.redirect(endpoints.otherProcess, endpoints.sink);
             }
         }
@@ -336,7 +337,7 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, HANDLE game
             status = HRESULT_FROM_WIN32(GetLastError());
         }
         for (unsigned step = 0; SUCCEEDED(status) &&
-             (game ? WaitForSingleObject(game, 0) == WAIT_TIMEOUT : step < 650); ++step) {
+             (game ? game->alive() : step < 650); ++step) {
             diagnostics.beginLoop(spatial);
             const auto scanUs = lastRouteUs.exchange(0, std::memory_order_relaxed);
             diagnostics.count.maxRouteUs = (std::max)(diagnostics.count.maxRouteUs, scanUs);
@@ -510,7 +511,7 @@ void publishWheel(WheelBridge& wheel, const std::string& title, const std::strin
     InterlockedExchange(&wheel.sequence, sequence + 2);
 }
 
-int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wstring& ini) {
+int runFolderMode(DWORD pid, const RadioLifetime& game, SpatialBridge* spatial, const std::wstring& ini) {
     std::printf("Folder music mode.\n");
     wchar_t name[80]{};
     swprintf_s(name, L"Local\\LarpRadioFolder-%lu", pid);
@@ -575,7 +576,7 @@ int runFolderMode(DWORD pid, HANDLE game, SpatialBridge* spatial, const std::wst
     std::string wheelTitle = "\x01", wheelArtist;
     bool pausedByGame = false, receiverMuted = false;
     constexpr unsigned frames = 882;  // 20 ms
-    while (WaitForSingleObject(game, 0) == WAIT_TIMEOUT) {
+    while (game.alive()) {
         const ULONGLONG now = GetTickCount64();
         if (now >= nextIni) {
             nextIni = now + 400;
@@ -764,7 +765,7 @@ int main(int argc, char** argv) {
     }
     if (argc != 2) return 2;
     const auto pid = static_cast<DWORD>(std::strtoul(argv[1], nullptr, 10));
-    const HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    const RadioLifetime game(pid);
     wchar_t name[70]{};
     swprintf_s(name, L"Local\\LarpSpotifySpatial-%lu", pid);
     const HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
@@ -780,16 +781,15 @@ int main(int argc, char** argv) {
             int previousStatus = 0;
             std::wstring checkedSink;
             bool sinkCaptures = false;
-            while (WaitForSingleObject(game, 0) == WAIT_TIMEOUT) {
-                checkSpotifyRoute(routing, spatial, game, previousStatus, checkedSink, sinkCaptures);
-                if (WaitForSingleObject(game, 2000) != WAIT_TIMEOUT) break;
+            while (game.alive()) {
+                checkSpotifyRoute(routing, spatial, &game, previousStatus, checkedSink, sinkCaptures);
+                if (!game.alive(2000)) break;
             }
         }
         if (owner) CloseHandle(owner);
     }
     if (spatial) UnmapViewOfFile(spatial);
     if (mapping) CloseHandle(mapping);
-    if (game) CloseHandle(game);
     const int result = (game && spatial) ? 0 : 3;
     RoUninitialize();
     return result;

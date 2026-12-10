@@ -8,24 +8,33 @@
 #include <intrin.h>
 #include <thread>
 
+#ifdef SPOTIFY_VISE
+#define RADIO_IMPORT
+#else
+#define RADIO_IMPORT __declspec(dllimport)
+extern "C" RADIO_IMPORT void scriptRegister(HMODULE, void (*)());
+#endif
 extern "C" {
-__declspec(dllimport) void scriptRegister(HMODULE, void (*)());
-__declspec(dllimport) void scriptWait(DWORD);
-__declspec(dllimport) uint32_t getGameVersion();
-__declspec(dllimport) void* getGameBase();
-__declspec(dllimport) BOOL nativeExists(uint64_t);
-__declspec(dllimport) void nativeInit(uint64_t);
-__declspec(dllimport) void nativePush64(uint64_t);
-__declspec(dllimport) uint64_t* nativeCall();
-__declspec(dllimport) void logLine(const char*);
-__declspec(dllimport) void showNotification(const char*);
+RADIO_IMPORT void scriptWait(DWORD);
+RADIO_IMPORT uint32_t getGameVersion();
+RADIO_IMPORT void* getGameBase();
+RADIO_IMPORT BOOL nativeExists(uint64_t);
+RADIO_IMPORT void nativeInit(uint64_t);
+RADIO_IMPORT void nativePush64(uint64_t);
+RADIO_IMPORT uint64_t* nativeCall();
+RADIO_IMPORT void logLine(const char*);
+RADIO_IMPORT void showNotification(const char*);
 }
 
 #include "../spatial-radio/ModuleDirectory.h"
+#include "../spatial-radio/RadioLifetime.h"
 #include "DesktopBridge.h"
 #include "../spatial-radio/VehiclePosition.h"
 #include "../spatial-radio/SpatialSettings.h"
 namespace {
+std::atomic<bool> radioStopping{false};
+HANDLE stopEvent = nullptr;
+bool stationInstalled = false;
 constexpr uint32_t xboxBuild = 1794606036;
 constexpr uint32_t spotifyKey = 0x8aa15692; // WKTT
 constexpr uint32_t spotifyIndex = 20;
@@ -342,14 +351,6 @@ SpatialBridge* startSpatial() {
 
 void trial() {
     const auto base = reinterpret_cast<uintptr_t>(getGameBase());
-    if (!supported(base)) {
-        logLine("[RadioTrial] Build/signature check failed. Registry unchanged.");
-        return;
-    }
-    if (!vehicle_position::available() || !receiverSupported(base)) {
-        logLine("[RadioSpatial] Camera, vehicle or receiver check failed.");
-        return;
-    }
     auto* spatial = startSpatial();
     if (!spatial) {
         logLine("[RadioSpatial] Could not launch spatial audio helper.");
@@ -389,7 +390,7 @@ void trial() {
                                                : "[RadioSpatial] A dialogue or cinematic signal is unavailable.");
 
     logLine("[RadioTrial] Armed. Waiting for the original registry and no active station.");
-    for (;;) {
+    while (!radioStopping.load()) {
         uintptr_t manager = 0;
         uint32_t total = 0;
         if (read(base + managerGlobal, manager) && manager &&
@@ -399,11 +400,13 @@ void trial() {
                 logLine("[RadioTrial] Registration refused; no entry published.");
                 return;
             }
+            stationInstalled = true;
             break;
         }
         scriptWait(250);
     }
 
+    if (radioStopping.load()) return;
     char message[128]{};
     std::snprintf(message, sizeof(message), "[RadioTrial] Replaced WKTT at runtime (0x%08x), index %u, native unlocked=%u.",
                   spotifyKey, spotifyIndex, call(countNative));
@@ -419,7 +422,7 @@ void trial() {
     const auto notifications = NotificationSettings::load();
     if (bridge && pause_signal::supported(base)) {
         try {
-            std::thread(pause_signal::run, base, bridge).detach();
+            std::thread(pause_signal::run, base, bridge, stopEvent).detach();
         } catch (...) {
             logLine("[RadioTrial] Could not start pause synchronization.");
         }
@@ -429,7 +432,7 @@ void trial() {
     bool wasSeated = false;
     uint32_t lastStationIndex = noStation;
     std::array<int64_t, 11> previousEntryState{};
-    for (;;) {
+    while (!radioStopping.load()) {
         const uint32_t index = call(indexNative);
         const bool selected = index == spotifyIndex && selectedName(index) == spotifyKey;
         const bool seated = isSeated();
@@ -499,10 +502,52 @@ void trial() {
 }
 }
 
+void requestRadioStop() {
+    radioStopping.store(true);
+    metadata_preview::desktop.store(nullptr, std::memory_order_release);
+    if (stopEvent) SetEvent(stopEvent);
+}
+
+void runRadio(HMODULE module) {
+    const DWORD pid = GetCurrentProcessId();
+    const auto claimName = L"Local\\SpotifyRadio-Owner-" + std::to_wstring(pid);
+    const HANDLE claim = CreateMutexW(nullptr, FALSE, claimName.c_str());
+    if (!claim) return;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(claim);
+        logLine("[SpotifyRadio] Another loader already owns the radio.");
+        return;
+    }
+    radioModule = module;
+    const auto base = reinterpret_cast<uintptr_t>(getGameBase());
+    if (!supported(base) || !vehicle_position::available() || !receiverSupported(base)) {
+        CloseHandle(claim);
+        logLine("[SpotifyRadio] Required build signatures or natives are unavailable.");
+        return;
+    }
+    HMODULE pinned = nullptr;
+    // The stock registry and verified UI hooks retain references for the game session.
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&runRadio), &pinned)) {
+        CloseHandle(claim);
+        return;
+    }
+    stopEvent = CreateEventW(nullptr, TRUE, FALSE, radioStopName(pid).c_str());
+    if (stopEvent) {
+        trial();
+        requestRadioStop();
+    }
+    if (!stationInstalled) CloseHandle(claim);
+}
+
+#ifndef SPOTIFY_VISE
+void viceHookEntry() { runRadio(radioModule); }
+
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, void*) {
     if (reason == DLL_PROCESS_ATTACH) {
         radioModule = module;
-        scriptRegister(module, trial);
+        scriptRegister(module, viceHookEntry);
     }
     return TRUE;
 }
+#endif

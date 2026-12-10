@@ -271,9 +271,24 @@ internal static class RadioDesktop {
         catch(ObjectDisposedException) { }
     }
 
+    static bool MatchesViseLayout(string folder, string executable) {
+        var install = new DirectoryInfo(folder);
+        if (!File.Exists(Path.Combine(install.FullName, "SpotifyRadioVise.asi"))) return false;
+        for (var parent = install.Parent; parent != null && install.FullName.Length - parent.FullName.Length < 180; parent = parent.Parent) {
+            if (String.Equals(parent.Name, "vise", StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(Path.Combine(parent.FullName, "vise_core.dll"))) {
+                string runner = Path.GetDirectoryName(Path.GetFullPath(executable));
+                string host = parent.Parent.FullName;
+                return String.Equals(host, runner, StringComparison.OrdinalIgnoreCase) ||
+                    String.Equals(host, Path.Combine(runner, "bin"), StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        return false;
+    }
+
     static bool MatchesLarpLayout(string helperFolder, string executable) {
         var directory = Path.GetDirectoryName(Path.GetFullPath(executable));
-        if (!RunnerIdentity.IsLarp(executable))
+        if (!RunnerIdentity.IsRunner(executable))
             return false;
         string mods = Path.GetFullPath(helperFolder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         if (String.Equals(mods, Path.Combine(directory, "mods"), StringComparison.OrdinalIgnoreCase))
@@ -339,13 +354,14 @@ internal static class RadioDesktop {
         string folder=AppDomain.CurrentDomain.BaseDirectory;
         string name=@"Local\LarpSpotifyRadio-"+pid;
         try {
-            using(var game=Process.GetProcessById(pid)) {
+            using(var game=Process.GetProcessById(pid))
+            using(var lifetime=EventWaitHandle.OpenExisting(@"Local\SpotifyRadio-Stop-"+pid)) {
                 using(var output=new StreamWriter(Path.Combine(folder,"SpotifyRadioDesktop.log"),false)) {
                     log=output;
                     output.AutoFlush=true;
                     try {
-                        if(!MatchesLarpLayout(folder,game.MainModule.FileName)) {
-                            Note("Bridge rejected: SpotifyRadioMetadata.exe must be in mods beside larp.exe or in the installation root mods when larp.exe is in bin.");
+                        if(!MatchesLarpLayout(folder,game.MainModule.FileName) && !MatchesViseLayout(folder,game.MainModule.FileName)) {
+                            Note("Bridge rejected: SpotifyRadioMetadata.exe does not match the ViceHook or VISE directories for this runner.");
                             return 3;
                         }
                         using(var map=MemoryMappedFile.OpenExisting(name,MemoryMappedFileRights.Read))
@@ -356,7 +372,7 @@ internal static class RadioDesktop {
                             }
                             Note("Connected to LARP native radio station.");
                             if(FolderMode(folder)) {
-                                game.WaitForExit();
+                                while(!game.WaitForExit(350)&&!lifetime.WaitOne(0)) {}
                                 return 0;
                             }
                             var stop=new ManualResetEvent(false);
@@ -367,7 +383,7 @@ internal static class RadioDesktop {
                             pause.IsBackground=true;
                             pause.Start();
                             try {
-                                while(!game.WaitForExit(350)) {}
+                                while(!game.WaitForExit(350)&&!lifetime.WaitOne(0)) {}
                                 Note("LARP exited. Metadata watcher stopped.");
                             } finally {
                                 stop.Set();

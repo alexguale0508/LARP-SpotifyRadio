@@ -43,9 +43,9 @@ inline LONG appStatus(uintptr_t base, uintptr_t table, uint16_t count, uint32_t 
     return state >= 2 ? 2 : 1;
 }
 
-inline void run(uintptr_t base, DesktopBridge* bridge) {
+inline void run(uintptr_t base, DesktopBridge* bridge, HANDLE stop) {
     LONG previous = 0;
-    for (;;) {
+    do {
         uintptr_t manager = 0, table = 0, recheck = 0;
         uint16_t count = 0, recheckCount = 0;
         LONG status = 0;
@@ -63,7 +63,6 @@ inline void run(uintptr_t base, DesktopBridge* bridge) {
         // Two consistent samples avoid acting on the gap between pause and map.
         if (status == previous) InterlockedExchange(&bridge->pauseStatus, status);
         previous = status;
-        Sleep(60);
-    }
+    } while (WaitForSingleObject(stop, 60) == WAIT_TIMEOUT);
 }
 }
