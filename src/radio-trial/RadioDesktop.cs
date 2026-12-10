@@ -176,6 +176,19 @@ internal static class RadioDesktop {
                     Note("Spotify pause control failed: "+e.GetBaseException().Message);
                 }
             }
+            // Closing the runner from the pause menu never produces a gameplay transition.
+            // Only undo a pause that this worker requested on the still-selected session.
+            if(owner!=null &&
+               (pendingPause==null || (pendingPause.Wait(250) && pendingPause.Result)) &&
+               Object.Equals(UniqueSession(manager,filter),owner)) {
+                var info=owner.GetPlaybackInfo();
+                if(info.PlaybackStatus==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused &&
+                   info.Controls.IsPlayEnabled) {
+                    var resume=owner.TryPlayAsync().AsTask();
+                    Note(resume.Wait(500)&&resume.Result ? "Spotify resumed after game exit." :
+                                                          "Spotify resume after game exit was not confirmed.");
+                }
+            }
         } catch(Exception e) { Note("Spotify pause control unavailable: "+e.GetBaseException().Message); }
     }
 
@@ -501,7 +514,7 @@ internal static class RadioDesktop {
                             pause.Start();
                             try {
                                 WaitForGame(game,lifetime,view,false,card);
-                                Note("Game session ended. Metadata watcher stopped.");
+                                Note("Game session ended. Stopping media workers.");
                             } finally {
                                 stop.Set();
                                 bool pauseStopped=pause.Join(1100);
