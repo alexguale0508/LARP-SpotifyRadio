@@ -59,3 +59,76 @@ La comparación incluye el arranque del auxiliar. La prueba de la candidata incl
 ## Una sesión manual
 
 En una copia completa aislada, primero prueba instalación, actualización y desinstalación con dos runners sobre la misma carpeta. Arranca LARP, VISE y VODKA con el loader elegido, incluyendo una configuración de dos loaders, y verifica estación, procesos y recuperación al salir. Reproduce Spotify y un archivo local, cambia de pista con el selector abierto, y comprueba los avisos, mando, volumen y tarjeta. En ventana sin bordes, prueba también resoluciones diferentes. Sal del vehículo, retuna, entra al mapa, cambia el dispositivo de audio y cierra el reproductor. Repite una ruta breve con v1.1.3 y la candidata usando las mismas opciones. Registra tiempos de cuadro, CPU, RAM, VRAM y logs. Solo marca una aplicación externa compatible si las tres columnas de sesión, control y audio pasan.
+
+## VODKA 0.5.2 · instalación y validación aisladas
+
+### Qué se verificó
+
+La publicación oficial de VODKA 0.5.2 identifica el build `9ce1d887eb00-20261210201421`. Se descargó su ZIP, se verificó el SHA-256 oficial y se inspeccionaron los ejecutables sin arrancarlos. El `vodka.exe` contiene una importación de `xinput1_4.dll` y carece de `OriginalFilename`. Spotify Radio reconoce ese binario renombrado por tamaño y SHA-256. Se probó la detección de la copia oficial y la renombrada en el instalador, usando marcadores de presencia de ViceHook y VISE. Se rechazó un ejecutable sustituto del mismo tamaño. En otro ensayo, ambos auxiliares abrieron sus mapas y terminaron al recibir la señal de cierre para las dos estructuras de carpeta con un runner simulado bajo PATH limitado a System32. [Publicación de VODKA 0.5.2](https://github.com/skuza-oss/vodka/releases/tag/v0.5.2)
+
+- **ViceHook.** VODKA encuentra los DLL en `mods` junto al runner. Carga primero el host ViceHook cuando está presente y deja sus ASI al host. Spotify Radio instala `zSpotifyRadioTrial.dll` en `mods` junto a `ViceHook.dll`. El plugin importa ese DLL, por lo que el cargador de mods de VODKA por sí solo no es suficiente. [Cargador de mods del tag 0.5.2](https://github.com/skuza-oss/vodka/blob/v0.5.2/apps/larp/src/mods.rs)
+- **VISE.** Usa el bundle Windows de VISE con ABI 1.1, en una copia separada del runner. Su proxy `xinput1_4.dll`, `vise_core.dll` y `vise.ini` van junto a `vodka.exe`. Spotify Radio instala `SpotifyRadioVise.asi` en `plugins` junto con ambos auxiliares. La presencia de la importación confirma que existe el punto de entrada esperado. Falta probar el tick, las firmas del título y los natives en juego. [Instalación de VISE en Windows](https://github.com/letilav0/VISE#quick-start)
+- **Instalador autónomo.** El EXE de la candidata contiene Node.js privado x64, el motor de instalación, las herramientas de parcheo, el logo, los dos adaptadores, ambos auxiliares, el comprobador de audio y el INI. El autocontrol se ejecutó desde el paquete extraído con `PATH` limitado a System32. Para Spotify Radio se usan componentes de Windows x64, .NET Framework y Media Foundation. No se requiere instalar Node.js, npm, MSVC, Git ni el SDK. El juego, VODKA, sus runtimes y el loader elegido se obtienen por separado.
+
+### Instalación limpia
+
+1. Crea una carpeta nueva y escribible como `C:\Pruebas\SpotifyRadio-VODKA052`. Usa cuatro subcarpetas distintas: `runner-vicehook`, `runner-vise`, `game` y `originales`. Copia tu título completo a `game` con una copia normal, sin enlaces duros o simbólicos. Como mínimo deben quedar allí el ejecutable del título y todos los datos que espera VODKA.
+2. Desde la carpeta de prueba ejecuta el siguiente bloque **antes de instalar el mod**. Si algún hash difiere, usa una copia limpia de la revisión admitida. Conserva `originales` fuera de la carpeta que seleccionará el instalador.
+
+   ```powershell
+   Set-Location 'C:\Pruebas\SpotifyRadio-VODKA052'
+   $stock = [ordered]@{
+       'data.rpf' = 'e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c'
+       'data\ttdb\ui\ttdb_ui.ttpf' = 'dc983ed7f6b78d1693fa5757f17c03bafb790e851594fdf4d412579b61d867f6'
+   }
+   foreach ($file in $stock.Keys) {
+       $source = Join-Path (Resolve-Path .\game).Path $file
+       if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -ine $stock[$file]) {
+           throw "El recurso no corresponde a la revisión compatible: $file"
+       }
+       $dest = Join-Path (Resolve-Path .\originales).Path $file
+       New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+       Copy-Item -LiteralPath $source -Destination $dest
+   }
+   ```
+
+3. Descarga `vodka-win64.zip` y `SHA256SUMS.txt` de la publicación enlazada arriba. El SHA-256 oficial del ZIP es `659a120aa4ff25b19b3583ebfadd97192c55f950f0a72569b39c22de8cc32a91`. Verifícalo con `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip` y extrae el ZIP a cada carpeta de runner. `vodka.exe` debe quedar directamente dentro de cada una. Instala localmente en ambas el runtime D3D12 indicado por VODKA. Desde cada carpeta puedes ejecutar `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\get-runtimes.ps1 -Components D3D12 -Destination .`. VODKA también puede requerir el redistribuible de Microsoft Visual C++ x64. Usa los runtimes del runner si ya tienes una copia verificada.
+4. Prepara **un loader por carpeta**. En `runner-vicehook` coloca una distribución Windows x64 de ViceHook que corresponda al juego en `mods`, incluida `mods\ViceHook.dll`. En `runner-vise` instala el bundle Windows de VISE como documenta su proyecto, incluido el proxy en la raíz. Si solo tienes uno de los dos loaders, ejecuta únicamente esa mitad de la sesión. Deja la validación del otro pendiente.
+5. Comprueba el SHA-256 del ZIP de Spotify Radio con su archivo `.sha256` y extráelo a una carpeta aparte. Ejecuta `SpotifyRadioSetup.exe`. Para cada runner que vayas a probar, pulsa **Examinar** y elige su carpeta, luego elige la misma carpeta aislada `game` y pulsa **Instalar**. Con los dos instalados, el segundo se registra como propietario de los mismos recursos. No hay que copiar los adaptadores manualmente.
+6. Para empezar sin Spotify, crea `C:\Pruebas\SpotifyRadio-VODKA052\musica` con dos pistas de prueba. Edita el INI de cada runner dentro de `mods` o `plugins`, según corresponda. Configura `Mode=folder` y `Folder=C:\Pruebas\SpotifyRadio-VODKA052\musica` en `[Source]`. Si quieres comprobar la tarjeta en esta misma sesión, activa `Enabled=1` en `[Card]`. Para Spotify, restaura `Mode=app` con el runner cerrado y usa **Configurar audio** en el instalador. Asigna solo Spotify a la salida silenciosa y pulsa **Confirmar y probar**.
+
+### Una sesión de validación
+
+Abre **una ventana nueva de PowerShell** para cada runner que se pruebe. Cambia `runner-vicehook` por `runner-vise` en la segunda ejecución. Así los datos y la caché se escriben bajo la carpeta de prueba y no hace falta abrir el launcher ni usar su configuración global.
+
+```powershell
+$test = 'C:\Pruebas\SpotifyRadio-VODKA052'
+$runner = 'runner-vicehook'
+Set-Location (Join-Path $test $runner)
+$env:LARP_DATA_DIR = Join-Path $test "datos-$runner"
+$env:LARP_CACHE_DIR = Join-Path $test "cache-$runner"
+Remove-Item Env:\LARP_NO_MODS,Env:\LARP_MODS_DIR -ErrorAction SilentlyContinue
+.\vodka.exe config
+.\vodka.exe run (Join-Path $test 'game\game_scarlett_master.exe') --execute --console series-s
+```
+
+- Confirma en la salida de `config` que datos y caché apuntan a las rutas de prueba. En ViceHook, revisa el terminal y `mods\ViceHook.log`. En VISE, revisa `vise.log` junto al runner. Si el loader no carga el plugin, si aparece un fallo de firmas o si VISE no reconoce el perfil de juego, registra el error y cierra ese runner.
+- Espera a que cargue la partida. Confirma una sola estación y, después de que se registre, un proceso `SpotifySpatialAudio.exe` y un `SpotifyRadioMetadata.exe` para ese runner. Consulta `SpotifySpatialAudio.log` y `SpotifyRadioDesktop.log` en la carpeta del mod. Puedes revisar los procesos con `Get-Process SpotifySpatialAudio,SpotifyRadioMetadata -ErrorAction SilentlyContinue | Select-Object Id,Path`.
+- Selecciona Spotify Radio, deja abierto el selector y cambia de pista con Ctrl+Alt+L. Registra por separado si cambia la pista, si se actualizan el título y el artista nativos y si responde la tarjeta. Prueba pausa, anterior y volumen, entra y sal del vehículo y aléjate. Si quieres comprobar captura con Spotify, haz un segundo arranque del mismo runner con `Mode=app`. Conserva la configuración audiovisual durante la prueba.
+- Cierra el runner y confirma que desaparecen ambos auxiliares antes de iniciar el siguiente. Para terminar, desinstala primero un runner y comprueba que el otro conserva el parche. Desinstala el último y verifica los dos SHA-256 originales. Esta sesión cubre ambos métodos por separado. La coexistencia real de los dos loaders dentro de un proceso queda como caso independiente si decides probarla con otra copia.
+
+### Restauración si falla
+
+1. Cierra VODKA, su launcher y los auxiliares. Abre el mismo instalador y selecciona el runner aislado. Si aparece **Recuperar**, ejecútalo primero. Después pulsa **Desinstalar** en cada runner registrado sobre esa carpeta. El último restaura los originales tras verificar sus respaldos. El INI personalizado se puede conservar.
+2. Ejecuta el bucle siguiente con `$stock` del bloque anterior, desde la carpeta de prueba. Una diferencia significa que esa copia no quedó restaurada.
+
+   ```powershell
+   foreach ($file in $stock.Keys) {
+       $restored = Join-Path (Resolve-Path .\game).Path $file
+       if ((Get-FileHash -LiteralPath $restored -Algorithm SHA256).Hash -ine $stock[$file]) {
+           throw "La copia no coincide con el original: $file"
+       }
+   }
+   ```
+
+3. Si el instalador detecta un cambio externo, faltan respaldos o la recuperación se detiene, conserva los JSON, los archivos de diagnóstico y los respaldos. No fuerces la desinstalación. La salida segura es dejar esa copia fuera de uso, preparar una carpeta de juego nueva e intacta a partir de tu copia legal y volver a verificar los dos hashes. Si solo necesitas recuperar esos dos archivos, copia los respaldos verificados de `originales` a otra carpeta y conserva su jerarquía. Evita pegar los recursos originales sobre una instalación que siga registrada o compartida. Si Spotify quedó en la salida de prueba, devuelve esa aplicación a su salida habitual desde el mezclador de Windows.
