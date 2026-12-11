@@ -175,6 +175,7 @@ public:
         if (full == folder_ && shuffle == shuffle_ && subfolders == subfolders_ && cover == readCover_ && started_) return;
         folder_ = full; shuffle_ = shuffle; subfolders_ = subfolders;
         readCover_ = cover;
+        ring_.clear();
         dirty_ = true;
         jump_ = 0; hasJump_ = true;  // new folder: start over with its first track
         ready_.notify_one();
@@ -187,13 +188,15 @@ public:
     }
 
     void command(LONG cmd) {
-        if (cmd & kPlay) playing_ = true;
+        std::lock_guard<std::mutex> g(m_);
+        if (cmd & kPlay) { playing_ = true; ready_.notify_one(); }
         if (cmd & kPause) playing_ = false;
         if (cmd & (kNext | kPrev)) {
-            std::lock_guard<std::mutex> g(m_);
             if (!list_.empty() || dirty_) {
+                ring_.clear();
                 jump_ = (cmd & kNext) ? 1 : -1;
                 hasJump_ = true;
+                ++seekRevision_;
                 ready_.notify_one();
             }
         }
@@ -201,8 +204,18 @@ public:
 
     // Up to `frames` stereo frames of music at 44.1 kHz. 0 while paused or when the decoder is behind.
     size_t read(short* out, size_t frames) {
+        bool busy = false;
+        return read(out, frames, busy, false);
+    }
+
+    size_t read(short* out, size_t frames, bool& busy, bool nonblocking = true) {
+        busy = false;
         if (!playing_) return 0;
-        std::lock_guard<std::mutex> g(m_);
+        std::unique_lock<std::mutex> g(m_, std::defer_lock);
+        if (nonblocking) {
+            if (!g.try_lock()) { busy = true; return 0; }
+        } else g.lock();
+        if (!playing_) return 0;
         const size_t n = (std::min)(frames, ring_.size() / 2);
         for (size_t i = 0; i < 2 * n; ++i) { out[i] = ring_.front(); ring_.pop_front(); }
         played_ += n;
@@ -244,6 +257,7 @@ public:
     }
 
     bool playing() const { return playing_; }
+    uint64_t seekRevision() const { return seekRevision_.load(std::memory_order_relaxed); }
     size_t trackCount() {
         std::lock_guard<std::mutex> g(m_);
         return list_.size();
@@ -295,6 +309,7 @@ private:
             jump = jump_; hasJump_ = false; jump_ = 0;
             played = played_;
             if (jump == 0 || list_.empty()) return;
+            ring_.clear();
             const long long n = static_cast<long long>(list_.size());
             if (jump < 0 && played <= 3 * 44100) index_ = static_cast<size_t>((static_cast<long long>(index_) + n - 1) % n);
             else if (jump > 0) index_ = static_cast<size_t>((static_cast<long long>(index_) + 1) % n);
@@ -307,9 +322,10 @@ private:
             CoUninitialize();
             return;
         }
-        int failures = 0;
+        size_t failures = 0;
+        ComPtr<IMFSourceReader> prepared;
         while (!stop_) {
-            if (dirty_) rebuild();
+            if (dirty_) { prepared.Reset(); rebuild(); failures = 0; }
             std::wstring path;
             {
                 std::lock_guard<std::mutex> g(m_);
@@ -322,41 +338,67 @@ private:
             }
             if (hasJump_) {
                 // A skip that arrived while the decoder was between tracks.
+                prepared.Reset();
                 applyJump();
                 std::lock_guard<std::mutex> g(m_);
                 if (list_.empty()) continue;
                 path = list_[index_ % list_.size()];
             }
-            const bool ended = playOne(path);
+            auto reader = prepared ? std::move(prepared) : openTrack(path);
+            const bool ended = reader && playOne(path, *reader.Get());
+            reader.Reset();
             if (stop_) break;
-            if (!ended) {  // could not open or decode it
-                if (++failures >= 3) {
-                    std::unique_lock<std::mutex> lock(m_);
-                    ready_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || dirty_ || hasJump_; });
-                    failures = 0;
-                }
-            } else failures = 0;
             if (dirty_) continue;
-            if (hasJump_) { applyJump(); continue; }
-            std::lock_guard<std::mutex> g(m_);  // it played to the end: next track
+            if (hasJump_) { applyJump(); failures = 0; continue; }
+            if (ended) {
+                std::wstring next;
+                {
+                    std::lock_guard<std::mutex> g(m_);
+                    next = list_[(index_ + 1) % list_.size()];
+                }
+                // Open only the upcoming reader while the outgoing PCM drains.
+                prepared = openTrack(next);
+                std::unique_lock<std::mutex> g(m_);
+                ready_.wait(g, [&] { return ring_.empty() || stop_ || dirty_ || hasJump_; });
+                if (stop_ || dirty_ || hasJump_) continue;
+                index_ = (index_ + 1) % list_.size();
+                failures = 0;
+                continue;
+            }
+            std::printf("[folder] Windows could not decode: %ls\n", path.c_str());
+            std::unique_lock<std::mutex> g(m_);
+            if (dirty_ || hasJump_) continue;
+            ring_.clear();
             if (!list_.empty()) index_ = (index_ + 1) % list_.size();
+            if (++failures >= list_.size()) {
+                const auto oldCover = std::move(cover_);
+                cover_.clear(); title_.clear(); artist_.clear();
+                durMs_ = 0; played_ = 0; playing_ = false;
+                ++trackId_;
+                g.unlock();
+                if (!oldCover.empty()) DeleteFileW(oldCover.c_str());
+                std::printf("[folder] No playable files. Check the folder or restart after replacing the files.\n");
+                g.lock();
+                ready_.wait(g, [&] { return stop_ || dirty_ || hasJump_ || playing_; });
+                failures = 0;
+            }
         }
+        prepared.Reset();
         if (!cover_.empty()) DeleteFileW(cover_.c_str());
         MFShutdown();
         CoUninitialize();
     }
 
-    // Decodes one file into the ring. Returns true when it ended (or was skipped), false when it failed to open.
-    bool playOne(const std::wstring& path) {
+    static ComPtr<IMFSourceReader> openTrack(const std::wstring& path) {
         ComPtr<IMFAttributes> attrs;
         MFCreateAttributes(&attrs, 1);
         if (attrs) attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, FALSE);
         ComPtr<IMFSourceReader> reader;
-        if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.Get(), &reader))) return false;
+        if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), attrs.Get(), &reader))) return {};
         reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
         reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
         ComPtr<IMFMediaType> want;
-        if (FAILED(MFCreateMediaType(&want))) return false;
+        if (FAILED(MFCreateMediaType(&want))) return {};
         want->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
         want->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
         want->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
@@ -364,38 +406,48 @@ private:
         want->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
         want->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
         want->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 176400);
-        if (FAILED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, want.Get()))) return false;
+        if (FAILED(reader->SetCurrentMediaType(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, want.Get()))) return {};
+        return reader;
+    }
 
+    void publishTrack(const std::wstring& path, IMFSourceReader& reader) {
         long long dur = 0;
         PROPVARIANT pv;
         PropVariantInit(&pv);
-        if (SUCCEEDED(reader->GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &pv)) && pv.vt == VT_UI8)
+        if (SUCCEEDED(reader.GetPresentationAttribute(static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &pv)) && pv.vt == VT_UI8)
             dur = static_cast<long long>(pv.uhVal.QuadPart / 10000);
         PropVariantClear(&pv);
 
         const Tags tags = readTags(path);
-        if (!cover_.empty()) DeleteFileW(cover_.c_str());
-        const std::wstring cover = readCover_ ? extractCover(path) : std::wstring{};
+        if (stop_ || dirty_ || hasJump_) return;
+        std::wstring cover = readCover_ ? extractCover(path) : std::wstring{};
+        bool publish;
         {
             std::lock_guard<std::mutex> g(m_);
-            ring_.clear();
-            played_ = 0;
-            ++trackId_;
-            title_ = utf8(tags.title); artist_ = utf8(tags.artist); cover_ = cover; durMs_ = dur;
+            publish = !stop_ && !dirty_ && !hasJump_;
+            if (publish) {
+                if (!cover_.empty() && cover_ != cover) DeleteFileW(cover_.c_str());
+                title_ = utf8(tags.title); artist_ = utf8(tags.artist); cover_ = cover; durMs_ = dur;
+                ++trackId_;
+            }
         }
+        if (!publish && !cover.empty()) DeleteFileW(cover.c_str());
+    }
 
-        const size_t ringCap = 2 * 33000;  // about 0.75 s: short, so skips and track changes feel immediate
+    // Prime audio ahead of shell properties. Existing PCM can play while the decoder reads tags and the optional cover.
+    bool playOne(const std::wstring& path, IMFSourceReader& reader) {
+        constexpr size_t ringCap = 2 * 33000;
+        constexpr size_t metadataLead = 2 * 13230; // 300 ms decoded before optional cover work.
+        size_t decoded = 0;
+        bool published = false;
+        played_ = 0;
         while (!stop_ && !dirty_ && !hasJump_) {
             DWORD flags = 0;
             ComPtr<IMFSample> sample;
-            if (FAILED(reader->ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, nullptr, &sample))) return true;
+            if (FAILED(reader.ReadSample(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &flags, nullptr, &sample))) return false;
             if (flags & MF_SOURCE_READERF_ERROR) return false;
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
-                std::unique_lock<std::mutex> lock(m_);
-                ready_.wait(lock, [&] { return ring_.empty() || stop_ || dirty_ || hasJump_; });
-                return true;
-            }
-            if (!sample) continue;
+            const bool end = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+            if (!sample) { if (end) break; continue; }
             ComPtr<IMFMediaBuffer> buf;
             if (FAILED(sample->ConvertToContiguousBuffer(&buf))) continue;
             BYTE* data = nullptr;
@@ -411,10 +463,21 @@ private:
                 const size_t take = (std::min)(ringCap - ring_.size(), count - done);
                 ring_.insert(ring_.end(), pcm + done, pcm + done + take);
                 done += take;
+                if (!published) {
+                    decoded += take;
+                    // A single sample can fill the ring before its last frame is copied.
+                    if (decoded >= metadataLead) {
+                        lock.unlock();
+                        publishTrack(path, reader);
+                        published = true;
+                    }
+                }
             }
             buf->Unlock();
+            if (end) break;
         }
-        return true;
+        if (!published && decoded && !stop_ && !dirty_ && !hasJump_) publishTrack(path, reader);
+        return decoded != 0;
     }
 
     std::mutex m_;
@@ -430,6 +493,7 @@ private:
     int jump_ = 0;
     std::atomic<bool> hasJump_{false}, dirty_{true}, stop_{false}, playing_{false};
     std::atomic<long long> played_{0};  // stereo frames the mixer has taken from the current track
+    std::atomic<uint64_t> seekRevision_{0};
     bool started_ = false;
     std::thread thread_;
     std::atomic<bool> readCover_{true};

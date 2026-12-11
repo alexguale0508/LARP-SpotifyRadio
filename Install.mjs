@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
 import { prepareWkttLogo } from './tools/prepare-wktt-logo.mjs';
@@ -15,12 +15,13 @@ const plugin = 'zSpotifyRadioTrial.dll';
 const helpers = ['SpotifySpatialAudio.exe', 'SpotifyRadioMetadata.exe'];
 const visePlugin = 'SpotifyRadioVise.asi';
 const config = 'SpotifyRadio.ini';
+const iniBackupPrefix = 'Destination INI backup: ';
 const logs = ['SpotifyRadioDesktop.log', 'SpotifySpatialAudio.log'];
 const resources = [
     ['data.rpf', 'e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c'],
     ['data/ttdb/ui/ttdb_ui.ttpf', 'dc983ed7f6b78d1693fa5757f17c03bafb790e851594fdf4d412579b61d867f6'],
 ];
-function requireStopped() {
+function requireStopped(root) {
     if (process.platform !== 'win32') throw new Error('This package requires Windows.');
     // Official 0.5.2 has no OriginalFilename. Keep the same release identity as RunnerIdentity.cs.
     const identify = [
@@ -29,6 +30,9 @@ function requireStopped() {
         '  $image = $_.Path',
         '  if ($image) {',
         '    try {',
+        '      $directory = [IO.Path]::GetDirectoryName($image)',
+        '      if ([string]$_.Id -ne $env:SPOTIFY_RADIO_INSTALLER_PID -and ($directory -eq $env:SPOTIFY_RADIO_RUNNER_ROOT -or',
+        '          $directory -eq (Join-Path $env:SPOTIFY_RADIO_RUNNER_ROOT "bin"))) { "spotify-radio-selected-runner" }',
         '      ([Diagnostics.FileVersionInfo]::GetVersionInfo($image)).OriginalFilename -replace "[.]exe$", ""',
         '      if ((Get-Item -LiteralPath $image -ErrorAction SilentlyContinue).Length -eq 26645504 -and',
         '          (Get-FileHash -LiteralPath $image -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash -eq',
@@ -38,10 +42,10 @@ function requireStopped() {
         '}',
     ].join('\n');
     const list = spawnSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command',
-        identify], {encoding: 'utf8', windowsHide: true});
+        identify], {encoding: 'utf8', windowsHide: true, env: {...process.env, SPOTIFY_RADIO_RUNNER_ROOT: root}});
     assert(list.status === 0, 'Unable to check running programs.');
     const active = list.stdout.split(/\r?\n/).map(name => name.trim()).filter(name =>
-        /^(?:larp(?!gpufixer$)\S*|vodka\S*|game_scarlett\S*|SpotifySpatialAudio|SpotifyRadioMetadata)$/i.test(name));
+        /^(?:larp(?!gpufixer$)\S*|vodka\S*|game_scarlett\S*|SpotifySpatialAudio|SpotifyRadioMetadata|spotify-radio-selected-runner)$/i.test(name));
     assert(!active.length, 'Setup stopped before making changes. Close the game runner and wait for the Spotify Radio helpers to exit. ' +
         'Keep Spotify desktop open for the audio command. Running: ' + [...new Set(active)].join(', ') + '.');
 }
@@ -175,22 +179,32 @@ function loaderAvailableAt(layout, loader, mods) {
 }
 
 async function stageMigratedConfig(transaction, from, to, hashes, preparations, payload) {
-    const source = path.join(from, config), destination = path.join(to, config);
+    const source = transaction.file(path.join(from, config));
+    const destination = transaction.file(path.join(to, config));
     const baseline = hashes[config];
     delete hashes[config];
     if (!exists(source)) {
         const queue = await stageBinaries(transaction, to, [config], payload, hashes, preparations);
         queue();
-        return;
+        return null;
     }
     const sourceHash = await hash(source);
-    if (exists(destination)) {
-        assert(sourceHash === await hash(destination), 'Destination has a different SpotifyRadio.ini. Preserve it separately before migrating.');
+    const destinationHash = exists(destination) ? await hash(destination) : null;
+    const backup = destinationHash && destinationHash !== sourceHash
+        ? path.join(to, config + '.backup-' + randomUUID() + '.bak') : null;
+    if (backup) transaction.move(destination, backup, destinationHash);
+    if (destinationHash === sourceHash) {
         transaction.move(source, transaction.hold(source), sourceHash);
-        return;
+    } else {
+        transaction.move(source, destination, sourceHash);
+        if (baseline) hashes[config] = baseline;
     }
-    transaction.move(source, destination, sourceHash);
-    if (baseline) hashes[config] = baseline;
+    return {backup, verify() {
+        const currentHash = file => exists(file) ? hashText(fs.readFileSync(transaction.file(file))) : null;
+        assert(currentHash(source) === sourceHash && currentHash(destination) === destinationHash,
+            'SpotifyRadio.ini changed while preparing the loader migration. Try again.');
+        if (backup) assert(!exists(backup), 'The destination INI backup path already exists. Try again.');
+    }};
 }
 
 function verifyLayout(layout) {
@@ -211,15 +225,17 @@ function gameFiles(game, resourceList) {
     }));
 }
 
-async function verifyPatched(targets, patched) {
+async function verifyPatched(targets, patched, verifyBackups = true) {
     for (const item of targets) {
-        assert(exists(item.backup) && await hash(item.backup) === item.original, 'Original backup is missing or has changed: ' + item.backup);
+        if (verifyBackups)
+            assert(exists(item.backup) && await hash(item.backup) === item.original, 'Original backup is missing or has changed: ' + item.backup);
         assert(exists(item.file) && await hash(item.file) === patched?.[item.name], 'Game resource was changed after installation: ' + item.file);
     }
 }
 
 function validateOwners(shared) {
-    assert(shared?.version === 1 && Array.isArray(shared.owners) && shared.owners.length &&
+    // Old installers reject incomplete ownership records instead of assuming the known list is exhaustive.
+    assert(Array.isArray(shared?.owners) && (shared.version === 2 || (shared.version === 1 && shared.owners.length)) &&
         shared.owners.every(owner => typeof owner === 'string' && path.isAbsolute(owner)) &&
         new Set(shared.owners.map(key)).size === shared.owners.length, 'Invalid shared game manifest.');
     return shared;
@@ -233,21 +249,27 @@ async function storeJson(transaction, filename, value, preparations) {
     return {stage, content};
 }
 
-async function verifiedFiles(mods, manifest, names, allowMissing) {
+async function verifiedFiles(mods, manifest, names, action) {
     const checked = {};
     for (const name of names) {
         const file = path.join(mods, name);
         assert(manifest.mods?.[name], 'Installation manifest does not identify ' + name);
-        if (!exists(file) && allowMissing) continue;
+        if (!exists(file) && action === 'uninstall') continue;
         const actual = await hash(file);
-        assert(actual === manifest.mods[name], 'Installed file was changed: ' + name);
+        // The earlier local audio fix replaced only the helper. Recognize that
+        // exact, verified transition so this update can reconcile the manifest.
+        const previousAudioFix = name === 'SpotifySpatialAudio.exe' &&
+            manifest.mods[name] === '3fa068b16e490aeb9b4044fc026cd302df7e833413dbe41b388f9034f9c855fd' &&
+            actual === 'ae5d76dd059899f5947237d845879bb20fd687ada3d1c4de6fb382c0b1d31520';
+        assert(actual === manifest.mods[name] || (action === 'update' && previousAudioFix),
+            'Installed file was changed: ' + name + (previousAudioFix ? '. Update Spotify Radio first.' : ''));
         checked[name] = actual;
     }
     return checked;
 }
 
 export async function runSetup(action, layout, game, {
-    payload = packageRoot, resourceList = resources, beforeCommit = requireStopped, requestedLoader,
+    payload = packageRoot, resourceList = resources, beforeCommit = () => requireStopped(layout.root), requestedLoader,
     patchResource = (item, stage) => item.name === 'data.rpf'
         ? prepareName(item.file, stage)
         : prepareWkttLogo(item.file, path.join(payload, 'assets', 'SpotifyRadio.rgb'), stage),
@@ -280,8 +302,9 @@ export async function runSetup(action, layout, game, {
     if (action === 'install') {
         assert(game, 'Select the game resources folder.');
         if (shared) {
-            assert(!shared.owners.map(key).includes(key(root)), 'This runner already owns the game resource patch.');
-            await verifyPatched(targets, shared.patched);
+            assert(!shared.owners.map(key).includes(key(root)),
+                'The runner installation manifest is missing, but this runner is registered in the shared game manifest.');
+            await verifyPatched(targets, shared.patched, shared.version === 1);
             Object.assign(patched, shared.patched);
         } else {
             for (const item of targets) {
@@ -315,20 +338,20 @@ export async function runSetup(action, layout, game, {
             queue();
             if (shared) transaction.move(sharedFile, transaction.hold(sharedFile), await hash(sharedFile));
             await stageJson(transaction, ownerStage, sharedFile,
-                {version: 1, owners: [...(shared?.owners ?? []), root], patched});
+                {version: shared?.version ?? 1, owners: [...(shared?.owners ?? []), root], patched});
             await stageJson(transaction, runnerStage, journal, state);
             for (const prepare of preparations) await prepare();
         }, beforeCommit);
         return 'Installed Spotify Radio.';
     }
-    if (manifest.shared) {
-        assert(shared?.owners.map(key).includes(key(root)), 'Shared game manifest does not identify this runner.');
-        if (action === 'uninstall') await verifyPatched(targets, shared.patched);
-    } else if (action === 'uninstall') {
-        assert(!shared, 'The legacy runner is not registered with this shared game patch.');
-        await verifyPatched(targets, manifest.patched);
-    }
-    const old = await verifiedFiles(mods, manifest, [installedPlugin, ...helpers], action === 'uninstall');
+    const owners = shared?.owners ?? [];
+    const recoveringOwners = Boolean(game && !owners.some(owner => key(owner) === key(root)));
+    const patchedByRunner = manifest.patched;
+    if (shared)
+        assert(targets.every(item => shared.patched?.[item.name] === patchedByRunner?.[item.name]),
+            'The game and runner manifests record different resource hashes.');
+    if (recoveringOwners) await verifyPatched(targets, patchedByRunner, false);
+    const old = await verifiedFiles(mods, manifest, [installedPlugin, ...helpers], action);
     if (action === 'update') {
         const migrating = !sameLoader;
         const replaced = {...manifest, loader, modsFolder: relativeMods(root, targetMods), mods: {...manifest.mods}};
@@ -345,27 +368,39 @@ export async function runSetup(action, layout, game, {
             const file = path.join(mods, name);
             transaction.move(file, transaction.hold(file), sha);
         }
-        if (migrating) await stageMigratedConfig(transaction, mods, targetMods, replaced.mods, preparations, payload);
+        const iniMigration = migrating
+            ? await stageMigratedConfig(transaction, mods, targetMods, replaced.mods, preparations, payload) : null;
         const queue = await stageBinaries(transaction, targetMods, [...helpers, pluginName], payload, replaced.mods, preparations);
         queue();
-        if (!migrating && !manifest.shared && !shared && targets.length && targets.every(item => exists(item.backup) && exists(item.file))) {
-            await verifyPatched(targets, manifest.patched);
-            await addJson(sharedFile, {version: 1, owners: [root], patched: manifest.patched});
+        if (recoveringOwners) {
+            await addJson(sharedFile, {version: 2, owners: [...owners, root], patched: patchedByRunner});
             replaced.shared = true;
             replaced.version = 2;
         }
         await addJson(journal, replaced);
         await transaction.execute(async () => {
             for (const prepare of preparations) await prepare();
-        }, beforeCommit);
-        return migrating ? 'Changed the mod loader and preserved your settings.' : 'Updated Spotify Radio and preserved your settings.';
+        }, () => {
+            beforeCommit();
+            iniMigration?.verify();
+        });
+        const updated = migrating ? 'Changed the mod loader and preserved your settings.' : 'Updated Spotify Radio and preserved your settings.';
+        const registration = recoveringOwners
+            ? '\nRecovered this runner registration. Shared resources and backups were kept because other owners may exist.' : '';
+        const backup = iniMigration?.backup ? '\n' + iniBackupPrefix + iniMigration.backup : '';
+        return updated + registration + backup;
     }
-    const keep = shared ? shared.owners.filter(owner => key(owner) !== key(root)) : [];
-    if (keep.length) {
-        await addJson(sharedFile, {...shared, owners: keep});
+    assert(game, 'Select a valid game resources folder.');
+    const keep = owners.filter(owner => key(owner) !== key(root));
+    const cannotRestore = recoveringOwners || shared.version === 2 ||
+        (!keep.length && targets.some(item => !exists(item.backup)));
+    if (keep.length || cannotRestore) {
+        if (!recoveringOwners) await verifyPatched(targets, shared.patched, false);
+        await addJson(sharedFile, {version: cannotRestore ? 2 : 1, owners: keep, patched: patchedByRunner});
     } else {
+        await verifyPatched(targets, shared.patched);
         for (const item of targets) {
-            transaction.move(item.file, transaction.hold(item.file), (shared?.patched ?? manifest.patched)[item.name]);
+            transaction.move(item.file, transaction.hold(item.file), shared.patched[item.name]);
             transaction.move(item.backup, item.file, item.original);
         }
         if (shared) transaction.move(sharedFile, transaction.hold(sharedFile), await hash(sharedFile));
@@ -384,6 +419,7 @@ export async function runSetup(action, layout, game, {
     await transaction.execute(async () => {
         for (const prepare of preparations) await prepare();
     }, beforeCommit);
+    if (cannotRestore) return 'Uninstalled this runner only. Shared resources and backups were kept because ownership or original backups could not be verified.';
     return keep.length ? 'Uninstalled. The game patch is still used by another runner.' : 'Uninstalled. Restored both original game resources.';
 }
 
@@ -414,18 +450,126 @@ async function audioTool() {
     return import(source);
 }
 
+function readMusicSettings(bytes) {
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe)
+        return new TextDecoder('utf-16le', {fatal: true}).decode(bytes);
+    if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff)
+        return new TextDecoder('utf-16be', {fatal: true}).decode(bytes);
+    try {
+        return new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+    } catch (error) {
+        if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) throw error;
+    }
+
+    // Old Win32 profile files without a BOM can use the machine's ANSI code page.
+    // Use the Windows encoding with strict decoding instead of replacing old characters.
+    const decode = [
+        '$ErrorActionPreference = "Stop"',
+        '$bytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
+        '$encoding = [Text.Encoding]::GetEncoding([Text.Encoding]::Default.CodePage, [Text.EncoderFallback]::ExceptionFallback, [Text.DecoderFallback]::ExceptionFallback)',
+        '$text = $encoding.GetString($bytes)',
+        '[Console]::Write([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($text)))',
+    ].join('\n');
+    const result = spawnSync(path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        ['-NoProfile', '-NonInteractive', '-Command', decode],
+        {input: bytes.toString('base64'), encoding: 'ascii', windowsHide: true, maxBuffer: Math.max(65536, 4 * bytes.length)});
+    assert(result.status === 0 && result.stdout, 'Could not read the existing SpotifyRadio.ini encoding. Settings were preserved.');
+    return Buffer.from(result.stdout, 'base64').toString('utf16le');
+}
+
+function readSourceSettings(ini) {
+    const original = fs.readFileSync(ini);
+    const contents = readMusicSettings(original);
+    assert(!contents.includes('\u0000'), 'Could not read the existing SpotifyRadio.ini encoding. Settings were preserved.');
+    const eol = contents.includes('\r\n') ? '\r\n' : '\n';
+    const lines = contents.split(/\r?\n/);
+    const start = lines.findIndex(line => /^\s*\[Source\]\s*$/i.test(line));
+    let end = start < 0 ? 0 : start + 1;
+    while (end < lines.length && !/^\s*\[/.test(lines[end])) ++end;
+    const source = start < 0 ? [] : lines.slice(start + 1, end);
+    const value = pattern => source.find(line => pattern.test(line))
+        ?.replace(/^[^=]*=/, '').trim().replace(/^(['"])(.*)\1$/, '$2');
+    const mode = (value(/^\s*Mode\s*=/i) ?? 'app').toLowerCase();
+    return {original, lines, eol, start, end, source, mode: mode === 'spotify' ? 'app' : mode,
+        folder: value(/^\s*Folder\s*=/i) ?? ''};
+}
+
+function existingMusicFolder(folder) {
+    const expanded = folder.replace(/%([^%]+)%/g, (variable, name) => process.env[name] ?? variable);
+    if (!path.isAbsolute(expanded) || /[\r\n]/.test(expanded)) return null;
+    try { return fs.statSync(expanded).isDirectory() ? fs.realpathSync(expanded) : null; }
+    catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'EACCES' || error.code === 'EPERM') return null;
+        throw error;
+    }
+}
+
+export async function configureSource(layout, mode, folder, beforeCommit = () => requireStopped(layout.root)) {
+    assert(!layout.pending, 'Recover the previous setup operation first.');
+    assert(layout.manifest, 'Install Spotify Radio first.');
+    assert(mode === 'app' || mode === 'folder', 'Choose Spotify or local music.');
+    assert(folder == null || mode === 'folder', 'A music folder can only be selected in local music mode.');
+    verifyLayout(layout);
+    const ini = path.join(layout.mods, config);
+    const settings = readSourceSettings(ini);
+    const {original, lines, eol, start, end, source} = settings;
+    const selected = mode === 'folder' ? existingMusicFolder(folder ?? settings.folder) : null;
+    assert(mode !== 'folder' || selected, 'Choose an existing music folder.');
+    if (folder == null && mode === settings.mode) {
+        beforeCommit();
+        return selected;
+    }
+
+    if (folder != null) {
+        const body = source.filter(line => !/^\s*(Mode|Folder)\s*=/i.test(line));
+        if (start < 0) lines.push('[Source]', 'Mode=folder', 'Folder=' + selected);
+        else lines.splice(start + 1, end - start - 1, 'Mode=folder', 'Folder=' + selected, ...body);
+    } else {
+        const modeLine = source.findIndex(line => /^\s*Mode\s*=/i.test(line));
+        if (start < 0) lines.push('[Source]', 'Mode=' + mode);
+        else if (modeLine < 0) lines.splice(start + 1, 0, 'Mode=' + mode);
+        else lines[start + 1 + modeLine] = source[modeLine].replace(/^(\s*Mode\s*=\s*).*$/i, '$1' + mode);
+    }
+    const transaction = new SetupTransaction(layout.root, null);
+    const stage = transaction.stage(ini);
+    // Win32 profile reads require the UTF-16LE BOM for arbitrary Windows paths.
+    const updated = Buffer.from('\uFEFF' + lines.join(eol), 'utf16le');
+    transaction.move(ini, transaction.hold(ini), hashText(original));
+    transaction.move(stage, ini, hashText(updated));
+    await transaction.execute(() => fs.writeFileSync(stage, updated, {flag: 'wx'}), () => {
+        beforeCommit();
+        assert(fs.readFileSync(ini).equals(original), 'SpotifyRadio.ini changed while saving. Try again.');
+    });
+    return selected;
+}
+
+export async function configureMusicFolder(layout, folder, beforeCommit) {
+    assert(folder, 'Choose an existing music folder.');
+    return configureSource(layout, 'folder', folder, beforeCommit);
+}
+
 async function main() {
     const args = process.argv.slice(2);
     const [action, argument = '.', gameArg] = args.filter(arg => !arg.startsWith('--loader='));
     const requestedLoader = args.find(arg => arg.startsWith('--loader='))?.slice('--loader='.length);
-    assert(['install', 'update', 'uninstall', 'status', 'recover', 'audio', 'verify-audio', 'scan-audio', 'diagnose'].includes(action),
-        'Usage: node Install.mjs install|update|uninstall|recover|status|audio <runner folder> [game folder] [--loader=auto|vicehook|vise]');
+    assert(['install', 'update', 'uninstall', 'status', 'recover', 'audio', 'verify-audio', 'scan-audio', 'diagnose', 'folder', 'source'].includes(action),
+        'Usage: node Install.mjs install|update|uninstall|recover|status|audio|folder|source <runner folder> [folder or source mode] [--loader=auto|vicehook|vise]');
     const layout = installationLayout(argument);
     const {root, mods, journal, manifest, loader, viceHook, vise, pending} = layout;
     if (action === 'status') {
+        let sourceMode = 'app', musicFolder = null;
+        const ini = path.join(mods, config);
+        if (manifest && exists(ini)) {
+            try {
+                const settings = readSourceSettings(ini);
+                sourceMode = settings.mode;
+                musicFolder = existingMusicFolder(settings.folder);
+            } catch { sourceMode = null; }
+        }
         console.log(JSON.stringify({root, mods, loader, viceHook, vise, installed: Boolean(manifest),
             loaders: layout.options.loaders, installedLoaderAvailable: Boolean(manifest && loaderAvailableAt(layout, loader, mods)),
             game: pending || manifest?.game || readGamePath(root),
+            sourceMode, musicFolder,
             pending: Boolean(pending || exists(path.join(root, 'SpotifyRadio-transaction.json')))}));
         return;
     }
@@ -441,11 +585,24 @@ async function main() {
         assert(probe.status === 0, probe.error?.message ?? 'Could not inspect Windows audio.');
         return;
     }
-    requireStopped();
+    requireStopped(root);
     console.log('@stage:checks');
+    const reportRecoveredIniBackup = plan => {
+        for (const {to} of plan.moves)
+            if (/^SpotifyRadio\.ini\.backup-[0-9a-f-]{36}\.bak$/.test(path.basename(to))) console.log(iniBackupPrefix + to);
+    };
     await withLock(root, async () => {
-        if (await SetupTransaction.recover(root, null)) console.log('Recovered the previous runner transaction.');
+        if (await SetupTransaction.recover(root, null, reportRecoveredIniBackup)) console.log('Recovered the previous runner transaction.');
         const current = installationLayout(root);
+        if (action === 'folder') {
+            console.log(await configureMusicFolder(current, gameArg));
+            return;
+        }
+        if (action === 'source') {
+            const selected = await configureSource(current, gameArg);
+            console.log(selected ?? 'Spotify desktop selected.');
+            return;
+        }
         const target = current.pending || current.manifest?.game || gameArg || readGamePath(root);
         if (action === 'audio' || action === 'verify-audio') {
             assert(!current.pending, 'Recover the previous setup operation first.');
@@ -455,9 +612,22 @@ async function main() {
             if (exists(path.join(packageRoot, 'audio-check.exe'))) {
                 const {runAudioCheck} = await audioTool();
                 console.log('@stage:audio');
+                const confirm = action === 'audio';
+                if (confirm) {
+                    const bundledHelper = path.join(packageRoot, 'mods', 'SpotifySpatialAudio.exe');
+                    assert(await hash(bundledHelper) === current.manifest.mods['SpotifySpatialAudio.exe'],
+                        'Update Spotify Radio before confirming the output with this installer.');
+                }
                 const result = runAudioCheck(packageRoot, current.mods, action === 'verify-audio' ? '--preview' : '--confirm');
                 if (result.stdout) console.log(result.stdout.trim());
                 assert(result.status === 0, result.error?.message ?? 'The Spotify audio check did not pass.');
+                if (confirm) {
+                    // Windows stores mixer assignments by application. Check the installed
+                    // helper's identity after confirming the route with the independent probe.
+                    const output = spawnSync(helper, ['--repair-playback-output'], {windowsHide: true, timeout: 10000});
+                    if (output.status !== 0) console.log('AudioCheck status=35 hr=00000000 played=0');
+                    assert(output.status === 0, output.error?.message ?? 'Could not reset the conflicting Spotify Radio playback output.');
+                }
             } else {
                 assert(action === 'audio', 'The standalone audio preview is available in the graphical setup.');
                 const result = spawnSync(helper, ['--confirm-silent-route'], {windowsHide: true});
@@ -469,7 +639,7 @@ async function main() {
         assert(game || action === 'update' || action === 'recover', 'Select a valid game resources folder.');
         assert(!current.pending || game, 'The game folder for the interrupted transaction is unavailable.');
         const operation = async () => {
-            if (game && await SetupTransaction.recover(root, game)) {
+            if (game && await SetupTransaction.recover(root, game, reportRecoveredIniBackup)) {
                 console.log('Recovered the previous game transaction. Refresh the installation status.');
                 return;
             }

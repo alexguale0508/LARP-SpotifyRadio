@@ -1,5 +1,6 @@
 // LARP native-loader prototype. New runtime entry; no archive or save writes.
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -29,7 +30,6 @@ RADIO_IMPORT void showNotification(const char*);
 #include "../spatial-radio/ModuleDirectory.h"
 #include "../spatial-radio/RadioLifetime.h"
 #include "DesktopBridge.h"
-#include "MetadataRefresh.h"
 #include "RadioClaim.h"
 #include "../spatial-radio/VehiclePosition.h"
 #include "../spatial-radio/SpatialSettings.h"
@@ -413,9 +413,10 @@ void trial() {
     std::snprintf(message, sizeof(message), "[RadioTrial] Replaced WKTT at runtime (0x%08x), index %u, native unlocked=%u.",
                   spotifyKey, spotifyIndex, call(countNative));
     logLine(message);
+    bool selectorUiAvailable = false;
     if (!metadata_preview::install(base)) {
         logLine("[SpotifyMetadataPreview] Native UI verification failed.");
-    } else if (!metadata_preview::installUiPass(base)) {
+    } else if (!(selectorUiAvailable = metadata_preview::installUiPass(base))) {
         logLine("[SpotifyMetadataPreview] Live refresh unavailable on this executable.");
     }
     auto* bridge = startDesktop();
@@ -424,9 +425,15 @@ void trial() {
     const auto notifications = NotificationSettings::load();
     const auto settingsFile = moduleDirectory(radioModule) + L"SpotifyRadio.ini";
     const bool entryDiagnostics = GetPrivateProfileIntW(L"Diagnostics", L"RadioEntry", 0, settingsFile.c_str()) == 1;
-    if (bridge && pause_signal::supported(base)) {
+    const bool controlsEnabled = GetPrivateProfileIntW(L"Controls", L"Enabled", 1, settingsFile.c_str()) == 1;
+#ifdef SPOTIFY_VISE
+    auto* pauseAudio = spatial;
+#else
+    SpatialBridge* pauseAudio = nullptr;
+#endif
+    if ((bridge || pauseAudio) && pause_signal::supported(base)) {
         try {
-            std::thread(pause_signal::run, base, bridge, stopEvent).detach();
+            std::thread(pause_signal::run, base, bridge, stopEvent, pauseAudio).detach();
         } catch (...) {
             logLine("[RadioTrial] Could not start pause synchronization.");
         }
@@ -484,10 +491,21 @@ void trial() {
         const bool dialogue = audible && canReadDialogue &&
             (vehicle_position::call<uint32_t>(dialogueNative, 0ull) & 0xff) != 0;
         const bool cinematic = audible && canReadCinematic && (call(cinematicNative) & 0xff) != 0;
-        publishSpatial(*spatial, gain, seated, dialogue, cinematic, receiverOff, selected);
+        const bool gameplay = bridge && InterlockedCompareExchange(&bridge->pauseStatus, 0, 0) == 1;
+#ifdef SPOTIFY_VISE
+        const bool retainCabin = gameplay && seated && selected && audible && !receiverOff;
+#else
+        constexpr bool retainCabin = false;
+#endif
+        const bool watchSelector = controlsEnabled && seated && selected && !receiverOff && bridge &&
+            gameplay && selectorUiAvailable;
+        metadata_preview::watchSelector.store(watchSelector, std::memory_order_relaxed);
+        if (!watchSelector) metadata_preview::selectorLayoutAt.store(0, std::memory_order_relaxed);
+        const bool selector = watchSelector && metadata_preview::selectorRecent(
+            metadata_preview::selectorLayoutAt.load(std::memory_order_relaxed), GetTickCount64());
+        publishSpatial(*spatial, gain, seated, dialogue, cinematic, receiverOff, selected, selector, retainCabin);
         if (bridge) {
             metadata_preview::diagnosticSelected.store(selected, std::memory_order_relaxed);
-            metadata_preview::queueTrackChange(*bridge, selected && seated && !receiverOff);
             const bool active = gain.left > 0 || gain.right > 0;
             InterlockedExchange(&bridge->active, active ? 1 : 0);
             InterlockedExchange(&bridge->selected, selected ? 1 : 0);
@@ -511,6 +529,7 @@ void trial() {
 
 void requestRadioStop() {
     radioStopping.store(true);
+    metadata_preview::watchSelector.store(false, std::memory_order_release);
     metadata_preview::desktop.store(nullptr, std::memory_order_release);
     if (stopEvent) SetEvent(stopEvent);
 }

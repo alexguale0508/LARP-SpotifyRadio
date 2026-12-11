@@ -1,21 +1,5 @@
-#include <cstddef>
 #include <string>
-
-constexpr size_t textCapacity = 192;
-struct DesktopBridge {
-    uint32_t magic;
-    volatile LONG active;
-    volatile LONG64 tick;
-    volatile LONG sequence;
-    uint32_t titleSize, artistSize;
-    volatile LONG pauseStatus;
-    char title[textCapacity], artist[textCapacity];
-    volatile LONG commands;
-    volatile LONG selected;
-    volatile LONG mediaNotice;
-};
-static_assert(sizeof(DesktopBridge) == 432 && offsetof(DesktopBridge, title) == 32 &&
-              offsetof(DesktopBridge, artist) == 224 && offsetof(DesktopBridge, pauseStatus) == 28 && offsetof(DesktopBridge, commands) == 416);
+#include "MetadataRefresh.h"
 
 HMODULE radioModule;
 

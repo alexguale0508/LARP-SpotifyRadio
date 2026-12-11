@@ -43,8 +43,8 @@ inline LONG appStatus(uintptr_t base, uintptr_t table, uint16_t count, uint32_t 
     return state >= 2 ? 2 : 1;
 }
 
-inline void run(uintptr_t base, DesktopBridge* bridge, HANDLE stop) {
-    LONG previous = 0;
+inline void run(uintptr_t base, DesktopBridge* bridge, HANDLE stop, SpatialBridge* spatial) {
+    LONG previous = 0, published = 0;
     do {
         uintptr_t manager = 0, table = 0, recheck = 0;
         uint16_t count = 0, recheckCount = 0;
@@ -61,7 +61,11 @@ inline void run(uintptr_t base, DesktopBridge* bridge, HANDLE stop) {
             }
         }
         // Two consistent samples avoid acting on the gap between pause and map.
-        if (status == previous) InterlockedExchange(&bridge->pauseStatus, status);
+        if (status == previous && status != published) {
+            if (bridge) InterlockedExchange(&bridge->pauseStatus, status);
+            if (spatial) setSpatialPause(*spatial, status);
+            published = status;
+        }
         previous = status;
     } while (WaitForSingleObject(stop, 60) == WAIT_TIMEOUT);
 }

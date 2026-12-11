@@ -1,7 +1,6 @@
 #include <windows.h>
 #include <cstring>
 #include "../src/vise-sdk/vise.h"
-#include "../src/radio-trial/MetadataRefresh.h"
 #include "../src/radio-trial/RadioClaim.h"
 #include "../src/spatial-radio/AudioSource.h"
 
@@ -34,10 +33,6 @@ int main() {
         alternate.matches(LR"(C:\Downloads\vlc.exe)") ||
         alternate.matches(LR"(C:\Players\Discord.exe)") ||
         AudioSource{}.matches(LR"(C:\Players\chrome.exe)")) return 12;
-    MetadataRefresh refresh;
-    if (refresh.publish(2, false) || refresh.publish(3, true) || refresh.publish(4, true) != 4 ||
-        refresh.publish(4, true) || refresh.publish(4, false) || refresh.publish(4, true) != 4 ||
-        refresh.publish(6, true) != 6) return 9;
     const HANDLE first = claimRadioProcess();
     if (!first || claimRadioProcess()) return 10;
     CloseHandle(first);

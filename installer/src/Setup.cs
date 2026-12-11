@@ -76,6 +76,8 @@ sealed class Engine : IDisposable
         };
         start.EnvironmentVariables.Remove("NODE_OPTIONS");
         start.EnvironmentVariables.Remove("NODE_PATH");
+        using (var installer = Process.GetCurrentProcess())
+            start.EnvironmentVariables["SPOTIFY_RADIO_INSTALLER_PID"] = installer.Id.ToString(CultureInfo.InvariantCulture);
         var stdout = new StringBuilder();
         var stderr = new StringBuilder();
         using (var process = new Process {StartInfo = start}) {
@@ -146,6 +148,8 @@ sealed class Layout
     public string loader { get; set; }
     public bool installedLoaderAvailable { get; set; }
     public Dictionary<string, LoaderStatus> loaders { get; set; }
+    public string sourceMode { get; set; }
+    public string musicFolder { get; set; }
 }
 
 static class InstallerText
@@ -192,6 +196,7 @@ sealed class Setup : Form
     static readonly Color Warning = Color.FromArgb(255, 189, 133);
     readonly Engine engine = new Engine();
     readonly ComboBox language = new ComboBox();
+    readonly ComboBox source = new ComboBox();
     readonly TextBox root = new TextBox(), game = new TextBox(), details = new TextBox();
     readonly Label subtitle = new Label(), rootLabel = new Label(), gameLabel = new Label(),
         state = new Label(), audioTitle = new Label(), audioGuide = new Label(), status = new Label();
@@ -204,6 +209,7 @@ sealed class Setup : Form
     readonly Label loaderTitle = new Label(), loaderDetails = new Label(), loaderNotice = new Label();
     readonly ProgressBar progress = new ProgressBar();
     readonly LinkLabel legal = new LinkLabel();
+    readonly LinkLabel musicFolder = new LinkLabel();
     readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer();
     readonly float pixelScale;
     Layout layout;
@@ -328,16 +334,7 @@ sealed class Setup : Form
         language.Items.AddRange(new object[]{"English", "Español"});
         language.Dock = DockStyle.Top;
         language.Margin = Spacing(0, 12, 0, 0);
-        language.BackColor = Card;
-        language.ForeColor = Foreground;
-        language.DrawMode = DrawMode.OwnerDrawFixed;
-        language.DrawItem += (sender, e) => {
-            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            using (var brush = new SolidBrush(selected ? Border : Card)) e.Graphics.FillRectangle(brush, e.Bounds);
-            if (e.Index >= 0) TextRenderer.DrawText(e.Graphics, language.Items[e.Index].ToString(), language.Font,
-                e.Bounds, Foreground, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
-            e.DrawFocusRectangle();
-        };
+        StyleChoice(language);
         language.SelectedIndexChanged += (sender, e) => { spanish = language.SelectedIndex == 1; Translate(); };
         header.Controls.Add(language, 1, 0);
         Add(body, header, 54);
@@ -381,7 +378,23 @@ sealed class Setup : Form
         var audio = Table(1);
         audio.Padding = Spacing(15, 7, 15, 8);
         audio.BackColor = Card;
-        Add(audio, Caption(audioTitle, "", 12, Foreground), 32);
+        var audioHeader = Table(3);
+        audioHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        audioHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        audioHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        audioHeader.Controls.Add(Caption(audioTitle, "", 12, Foreground), 0, 0);
+        source.DropDownStyle = ComboBoxStyle.DropDownList;
+        source.Width = Pixels(162);
+        source.Anchor = AnchorStyles.Right;
+        source.Margin = Spacing(0, 0, 12, 0);
+        StyleChoice(source);
+        audioHeader.Controls.Add(source, 1, 0);
+        musicFolder.AutoSize = true;
+        musicFolder.Anchor = AnchorStyles.Right;
+        musicFolder.LinkColor = Green;
+        musicFolder.DisabledLinkColor = DisabledText;
+        audioHeader.Controls.Add(musicFolder, 2, 0);
+        Add(audio, audioHeader, 32);
         Add(audio, Caption(audioGuide, "", 10, Muted), 71);
         Add(audio, Row(setupAudio, mixer, confirm, verify, diagnose), 46);
         Add(body, audio, 164);
@@ -423,7 +436,23 @@ sealed class Setup : Form
         confirm.Click += async (sender, e) => await Operate("audio");
         verify.Click += async (sender, e) => await Operate("verify-audio");
         setupAudio.Click += async (sender, e) => await ScanAudio();
+        source.SelectionChangeCommitted += async (sender, e) => await SwitchSource();
+        musicFolder.LinkClicked += async (sender, e) => await ChooseMusicFolder();
         diagnose.Click += async (sender, e) => await ExportDiagnostics();
+    }
+
+    static void StyleChoice(ComboBox choice)
+    {
+        choice.BackColor = Card;
+        choice.ForeColor = Foreground;
+        choice.DrawMode = DrawMode.OwnerDrawFixed;
+        choice.DrawItem += (sender, e) => {
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            using (var brush = new SolidBrush(selected && choice.Enabled ? Border : Card)) e.Graphics.FillRectangle(brush, e.Bounds);
+            if (e.Index >= 0) TextRenderer.DrawText(e.Graphics, choice.Items[e.Index].ToString(), choice.Font,
+                e.Bounds, choice.Enabled ? Foreground : DisabledText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
+            e.DrawFocusRectangle();
+        };
     }
 
     void Translate()
@@ -439,10 +468,9 @@ sealed class Setup : Form
         update.Text = layout != null && layout.pending ? T("Recover", "Recuperar") : T("Update", "Actualizar");
         uninstall.Text = T("Uninstall", "Desinstalar");
         loaderTitle.Text = T("Mod loader", "Cargador de mods");
-        audioTitle.Text = T("Spotify audio", "Audio de Spotify");
-        audioGuide.Text = T(
-            "Close the runner and play Spotify on This computer. Check your outputs, then use the mixer to move only Spotify to a physically silent alternative. Keep the runner on your usual output. Confirm and listen to the short test before opening the runner.",
-            "Cierra el runner y reproduce Spotify en Este equipo. Revisa tus salidas y usa el mezclador para asignar solo Spotify a una alternativa que no se oiga físicamente. Deja el runner en su salida habitual. Confirma y escucha la prueba breve antes de abrir el runner.");
+        audioTitle.Text = T("Audio source", "Fuente de audio");
+        source.AccessibleName = audioTitle.Text;
+        musicFolder.Text = T("Music folder…", "Carpeta de música…");
         setupAudio.Text = T("Set up audio", "Configurar audio");
         mixer.Text = T("Open volume mixer", "Abrir mezclador");
         confirm.Text = T("Confirm and test", "Confirmar y probar");
@@ -539,8 +567,12 @@ sealed class Setup : Form
         update.Text = ready && layout.pending ? T("Recover", "Recuperar") :
             ready && layout.installed && selected != null && selected != layout.loader
                 ? T("Change loader", "Cambiar cargador") : T("Update", "Actualizar");
-        uninstall.Enabled = confirm.Enabled = verify.Enabled = ready && layout.installed && !layout.pending;
-        setupAudio.Enabled = diagnose.Enabled = ready;
+        uninstall.Enabled = source.Enabled = musicFolder.Enabled = ready && layout.installed && !layout.pending;
+        string mode = layout == null ? "app" : layout.sourceMode;
+        confirm.Enabled = verify.Enabled = uninstall.Enabled && Same(mode, "app");
+        setupAudio.Enabled = ready && Same(mode, "app");
+        diagnose.Enabled = ready;
+        UpdateSource();
         foreach (var button in new[]{install, update}) {
             button.BackColor = button.Enabled ? Green : Card;
             button.ForeColor = button.Enabled ? Background : DisabledText;
@@ -571,6 +603,33 @@ sealed class Setup : Form
 
     static bool Same(string left, string right) { return String.Equals(left, right, StringComparison.OrdinalIgnoreCase); }
 
+    void UpdateSource()
+    {
+        string mode = layout == null ? "app" : layout.sourceMode;
+        string local = T("Local music", "Música local");
+        bool external = Same(mode, "external");
+        source.BeginUpdate();
+        try {
+            if (source.Items.Count != (external ? 3 : 2) || !Same(source.Items[1] as string, local)) {
+                source.Items.Clear();
+                source.Items.AddRange(new object[]{"Spotify", local});
+                if (external) source.Items.Add(T("External app", "Aplicación externa"));
+            }
+            source.SelectedIndex = Same(mode, "app") ? 0 : Same(mode, "folder") ? 1 : external ? 2 : -1;
+        } finally { source.EndUpdate(); }
+
+        if (Same(mode, "folder"))
+            audioGuide.Text = T("Use Music folder to choose where to play your files from. To return to Spotify, close the runner and select Spotify above.",
+                "Usa Carpeta de música para elegir de dónde reproducir tus archivos. Para volver a Spotify, cierra el runner y selecciona Spotify arriba.");
+        else if (external)
+            audioGuide.Text = T("An external app is selected in SpotifyRadio.ini. Close the runner before changing the source.",
+                "Hay una aplicación externa seleccionada en SpotifyRadio.ini. Cierra el runner antes de cambiar de fuente.");
+        else
+            audioGuide.Text = T(
+                "Close the runner and play Spotify on This computer. Check your outputs, then use the mixer to move only Spotify to a physically silent alternative. Keep the runner on your usual output. Confirm and listen to the short test before opening the runner.",
+                "Cierra el runner y reproduce Spotify en Este equipo. Revisa tus salidas y usa el mezclador para asignar solo Spotify a una alternativa que no se oiga físicamente. Deja el runner en su salida habitual. Confirma y escucha la prueba breve antes de abrir el runner.");
+    }
+
     string Browse(string current)
     {
         using (var dialog = new FolderBrowserDialog {
@@ -580,6 +639,41 @@ sealed class Setup : Form
             if (Directory.Exists(current)) dialog.SelectedPath = current;
             return dialog.ShowDialog(this) == DialogResult.OK ? dialog.SelectedPath : null;
         }
+    }
+
+    async Task ChooseMusicFolder()
+    {
+        if (busy || layout == null || !layout.installed || layout.pending) return;
+        string selected = Browse(layout.musicFolder ?? Environment.GetFolderPath(Environment.SpecialFolder.MyMusic));
+        if (selected == null) { UpdateSource(); return; }
+        await SaveSource("folder", selected, true);
+    }
+
+    async Task SwitchSource()
+    {
+        if (busy || layout == null || !layout.installed || layout.pending) return;
+        int selection = source.SelectedIndex;
+        if (selection != 0 && selection != 1) return;
+        bool local = selection == 1;
+        string mode = local ? "folder" : "app";
+        if (local && String.IsNullOrEmpty(layout.musicFolder)) await ChooseMusicFolder();
+        else if (!Same(layout.sourceMode, mode)) await SaveSource("source", mode, local);
+    }
+
+    async Task SaveSource(string action, string value, bool local)
+    {
+        string runner = layout.root;
+        Begin(T("Saving audio source…", "Guardando la fuente de audio…"));
+        try {
+            string result = await Task.Run(() => engine.Run(action, runner, value, null));
+            await LoadLayout(false);
+            lastPreview = null;
+            if (local) details.Text = result;
+            status.Text = local
+                ? T("Local music selected. You can open the runner.", "Música local seleccionada. Ya puedes abrir el runner.")
+                : T("Spotify selected. You can check the output with Confirm and test.", "Spotify seleccionado. Puedes comprobar la salida con Confirmar y probar.");
+        } catch (Exception error) { ShowError(error); }
+        finally { End(); }
     }
 
     void SetRoot(string folder)
@@ -600,9 +694,13 @@ sealed class Setup : Form
         if (String.IsNullOrWhiteSpace(input) || !Directory.Exists(input)) return null;
         var folder = new DirectoryInfo(input);
         if (Same(folder.Name, "mods") && folder.Parent != null) folder = folder.Parent;
-        if (Same(folder.Name, "bin") && folder.Parent != null && RunnerIdentity.HasRunner(folder.FullName))
+        if (Same(folder.Name, "bin") && folder.Parent != null && (RunnerIdentity.HasRunner(folder.FullName) ||
+            File.Exists(Path.Combine(folder.FullName, "SpotifyRadio-install.json")) ||
+            File.Exists(Path.Combine(folder.Parent.FullName, "SpotifyRadio-install.json"))))
             folder = folder.Parent;
-        return RunnerIdentity.HasRunner(folder.FullName) ||
+        return File.Exists(Path.Combine(folder.FullName, "SpotifyRadio-install.json")) ||
+               File.Exists(Path.Combine(folder.FullName, "bin", "SpotifyRadio-install.json")) ||
+               RunnerIdentity.HasRunner(folder.FullName) ||
                RunnerIdentity.HasRunner(Path.Combine(folder.FullName, "bin")) ? folder.FullName : null;
     }
 
@@ -752,7 +850,8 @@ sealed class Setup : Form
     {
         if (busy || layout == null) return;
         if (action == "uninstall" && MessageBox.Show(this,
-            T("Remove Spotify Radio? Original resources are restored when the last runner is removed.", "¿Desinstalar Spotify Radio? Los recursos originales se restauran al quitar el último runner."),
+            T("Remove Spotify Radio from this runner? Original resources are restored only if this is the last verified owner and both original backups are available.",
+              "¿Desinstalar Spotify Radio de este runner? Los recursos originales se restauran solo si es el último propietario verificado y están disponibles los dos respaldos originales."),
             uninstall.Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         if (action == "audio" && MessageBox.Show(this,
             T("Confirm only if Spotify is playing on a separate output that you cannot physically hear.",
@@ -775,14 +874,21 @@ sealed class Setup : Form
                 result += Environment.NewLine + await Task.Run(() => engine.Run(
                     "verify-audio", selected, null, stage => BeginInvoke((Action)(() => ShowStage(stage)))));
             }
-            details.Text = result;
+            const string iniBackupPrefix = "Destination INI backup: ";
+            bool backedUpIni = result.Contains(iniBackupPrefix);
+            details.Text = result.Replace(iniBackupPrefix, T(iniBackupPrefix, "Respaldo del INI de destino: "));
             await LoadLayout(false);
             switch (action) {
-                case "install": status.Text = T("Installed. Configure Spotify audio before opening the runner.", "Instalado. Configura el audio de Spotify antes de abrir el runner."); break;
+                case "install": status.Text = T("Installed. Configure Spotify audio or choose a music folder.",
+                                              "Instalado. Configura el audio de Spotify o elige una carpeta de música."); break;
                 case "recover": status.Text = T("Recovery complete.", "Recuperación completada."); break;
-                case "update": status.Text = migrated ? T("Loader changed. Your configuration was preserved.", "Se cambió el cargador y se conservó tu configuración.") :
+                case "update": status.Text = result.Contains("Recovered this runner registration") ?
+                    T("Runner registration recovered. Shared resources were kept.", "Se recuperó el registro del runner. Se conservaron los recursos compartidos.") :
+                    migrated ? T("Loader changed. Your configuration was preserved.", "Se cambió el cargador y se conservó tu configuración.") :
                     T("Updated. Your configuration was preserved.", "Actualizado. Se conservó tu configuración."); break;
-                case "uninstall": status.Text = T("Uninstalled. Personal settings were kept.", "Desinstalado. Se conservó la configuración personal."); break;
+                case "uninstall": status.Text = result.Contains("Uninstalled this runner only") ?
+                    T("Removed from this runner. Shared resources and backups were kept.", "Se quitó de este runner. Se conservaron los recursos compartidos y los respaldos.") :
+                    T("Uninstalled. Personal settings were kept.", "Desinstalado. Se conservó la configuración personal."); break;
                 default:
                     RememberPreview(result);
                     bool heard = MessageBox.Show(this,
@@ -795,6 +901,8 @@ sealed class Setup : Form
                                         : T("Check headphone or speaker volume and repeat the test.", "Revisa el volumen de tus auriculares o altavoces y repite la prueba.");
                     break;
             }
+            if (backedUpIni) status.Text = T("Destination INI backed up. See the path below.",
+                                             "Se respaldó el INI de destino. La ruta está en los detalles.");
         } catch (Exception error) {
             if (previewStarted) RememberPreview(error.Message);
             ShowError(error);
@@ -834,6 +942,8 @@ sealed class Setup : Form
             case 32: return T("The audio route changed during the test. Rescan and repeat setup.", "La ruta de audio cambió durante la prueba. Vuelve a detectarla y configurar el audio.");
             case 33: return T("Spotify was detected but capture was silent. Play a song and check Spotify's volume.", "Spotify se detectó, pero la captura fue silenciosa. Reproduce una canción y revisa su volumen.");
             case 34: return T("Spotify was captured, but Windows did not play the test. Check the main output.", "Se capturó Spotify, pero Windows no reprodujo la prueba. Revisa la salida principal.");
+            case 35: return T("The Spotify Radio helper could not return to the main output. Check its assignment in the Windows mixer.",
+                              "El auxiliar de Spotify Radio no pudo volver a la salida principal. Revisa su asignación en el mezclador de Windows.");
             default: return T("Audio check failed. See the details or export a diagnostic report.", "Falló la comprobación de audio. Revisa los detalles o exporta un diagnóstico.");
         }
     }
@@ -913,10 +1023,18 @@ sealed class Setup : Form
         var checks = AudioResults(message);
         if (checks.Count > 0) status.Text = AudioAdvice(Int32.Parse(checks[checks.Count-1].Groups[1].Value, CultureInfo.InvariantCulture));
         else if (message.Contains("Close the game runner")) status.Text = T("Close the runner and its helpers, then retry. You can leave Spotify open.", "Cierra el runner y sus auxiliares. Puedes dejar Spotify abierto.");
+        else if (message.Contains("Choose an existing music folder"))
+            status.Text = T("Select an existing music folder and try again.", "Elige una carpeta de música existente y vuelve a intentarlo.");
+        else if (message.Contains("SpotifyRadio.ini changed while saving"))
+            status.Text = T("The INI changed while saving the source. Try again.", "El INI cambió al guardar la fuente. Vuelve a intentarlo.");
         else if (message.Contains("Choose ViceHook") || message.Contains("Choose the new mod loader"))
             status.Text = T("Select ViceHook or VISE to continue.", "Elige ViceHook o VISE para continuar.");
-        else if (message.Contains("different SpotifyRadio.ini"))
-            status.Text = T("The destination already has different settings. Save that INI separately and try again.", "El destino ya tiene otra configuración. Guarda ese INI por separado y vuelve a intentar.");
+        else if (message.Contains("SpotifyRadio.ini changed while preparing"))
+            status.Text = T("The INI changed while preparing the migration. Try again.", "El INI cambió mientras se preparaba la migración. Vuelve a intentarlo.");
+        else if (message.Contains("Update Spotify Radio first"))
+            status.Text = T("Update Spotify Radio before removing the experimental helper.", "Actualiza Spotify Radio antes de retirar el auxiliar experimental.");
+        else if (message.Contains("runner installation manifest is missing"))
+            status.Text = T("The runner manifest is missing. Shared resources were kept.", "Falta el manifiesto del runner. Se conservaron los recursos compartidos.");
         else if (message.Contains("Selected mod loader") || message.Contains("registered mod loader") || message.Contains("No compatible mod loader"))
             status.Text = T("The selected loader does not meet the requirements. Check loader detection.", "El cargador seleccionado no cumple los requisitos. Revisa la detección.");
         else if (message.Contains("output") || message.Contains("Audio route")) status.Text = T("Spotify output could not be verified. Check the mixer and try again.", "No se pudo verificar la salida de Spotify. Revisa el mezclador y vuelve a intentar.");
@@ -948,6 +1066,7 @@ sealed class Setup : Form
             string bin = Path.Combine(path, "bin"), mods = Path.Combine(bin, "mods");
             string vice = Path.Combine(mods, "ViceHook.dll"), vise = Path.Combine(bin, "vise_core.dll");
             string proxy = Path.Combine(bin, "xinput1_4.dll"), runner = Path.Combine(bin, "larp.exe");
+            string registered = Path.Combine(bin, "SpotifyRadio-install.json"), renamed = Path.Combine(bin, "renamed-runner.exe");
             Directory.CreateDirectory(mods);
             try {
                 File.WriteAllText(runner, "");
@@ -976,8 +1095,21 @@ sealed class Setup : Form
                 File.Delete(vice);
                 refresh();
                 if (!form.loaderAuto.Enabled || !form.install.Enabled || form.loaderVice.Enabled || form.SelectedLoader() != "vise") return 19;
+                File.Move(runner, renamed);
+                File.WriteAllText(registered, "{}");
+                if (!Same(FindRoot(path), path) || !Same(FindRoot(bin), path)) return 20;
+                form.layout.installed = true;
+                form.layout.sourceMode = "folder";
+                form.language.SelectedIndex = 1;
+                form.UpdateButtons();
+                if (!form.source.Enabled || form.source.SelectedIndex != 1 ||
+                    (string)form.source.SelectedItem != "Música local" || form.confirm.Enabled || form.verify.Enabled) return 21;
+                form.layout.sourceMode = "app";
+                form.language.SelectedIndex = 0;
+                if (form.source.SelectedIndex != 0 || (string)form.source.Items[1] != "Local music" ||
+                    !form.confirm.Enabled || !form.verify.Enabled) return 22;
             } finally {
-                foreach (string file in new[]{vice, vise, proxy, runner}) File.Delete(file);
+                foreach (string file in new[]{vice, vise, proxy, runner, registered, renamed}) File.Delete(file);
                 Directory.Delete(mods);
                 Directory.Delete(bin);
                 Directory.Delete(path);

@@ -17,16 +17,19 @@ inline void logMixFormat(IMMDeviceEnumerator& devices, const std::wstring& id, c
 struct AudioDiagnostics {
     struct Counts {
         unsigned packets = 0, submitted = 0, silent = 0, discontinuities = 0;
-        unsigned timestampErrors = 0, jumps = 0, queueEmpty = 0, queueMax = 0;
+        unsigned timestampErrors = 0, jumps = 0, repeatedPositions = 0, queueMax = 0;
+        unsigned underruns = 0, eventWakes = 0, timeoutWakes = 0, queueMaxFrames = 0;
+        unsigned prerollFrames = 0;
+        unsigned decoderWaits = 0, decoderBusy = 0;
         unsigned quiet = 0, queueFull = 0, oversized = 0, submitErrors = 0, captureErrors = 0;
-        UINT64 droppedFrames = 0, gapFrames = 0, maxLoopUs = 0, maxRouteUs = 0, maxBridgeMs = 0;
+        UINT64 droppedFrames = 0, gapFrames = 0, maxLoopUs = 0, maxProcessUs = 0, maxRouteUs = 0, maxBridgeMs = 0;
     } count;
 
     AudioDiagnostics() {
         LARGE_INTEGER value{};
         QueryPerformanceFrequency(&value);
         frequency = static_cast<UINT64>(value.QuadPart);
-        start = previousLoop = lastReport = now();
+        start = previousLoop = snapshotAt = lastReport = now();
         initialCpu = sampleCpu();
     }
 
@@ -57,29 +60,39 @@ struct AudioDiagnostics {
             havePosition = false;
             return;
         }
-        if (havePosition && position != expectedPosition) {
+        if (havePosition && position == lastPosition) {
+            ++count.repeatedPositions;
+        } else if (havePosition && position != expectedPosition) {
             ++count.jumps;
             if (position > expectedPosition) count.gapFrames += position - expectedPosition;
         }
+        lastPosition = position;
         expectedPosition = position + frames;
         havePosition = true;
     }
 
-    void queued(UINT32 buffers, bool powerOff) {
+    void queued(UINT32 buffers, UINT32 frames) {
         count.queueMax = (std::max)(count.queueMax, buffers);
-        const auto current = now();
-        if (hasOutput && !powerOff && !buffers && micros(current - lastOutput) < 250000) ++count.queueEmpty;
+        count.queueMaxFrames = (std::max)(count.queueMaxFrames, frames);
     }
 
-    void accepted() {
-        ++count.submitted;
-        hasOutput = true;
-        lastOutput = now();
+    // Single producer (the audio thread) and single consumer (the route
+    // worker). Never wait for the route scan or logging to finish.
+    void snapshot(bool final = false) {
+        const auto current = now();
+        if ((!final && micros(current - snapshotAt) < 5000000) ||
+            pending.load(std::memory_order_acquire)) return;
+        reportCount = count;
+        count = {};
+        snapshotAt = reportAt = current;
+        pending.store(true, std::memory_order_release);
     }
 
-    void report(bool final = false) {
-        const auto current = now();
-        if (!final && micros(current - lastReport) < 5000000) return;
+    void report() {
+        if (!pending.load(std::memory_order_acquire)) return;
+        const auto current = reportAt;
+        const auto logged = reportCount;
+        pending.store(false, std::memory_order_release);
         SYSTEMTIME clock{};
         GetLocalTime(&clock);
         const auto cpu = sampleCpu();
@@ -90,16 +103,18 @@ struct AudioDiagnostics {
         const double helperPercent = cpu.helper >= initialCpu.helper && elapsedUs
             ? 10.0 * (cpu.helper - initialCpu.helper) / elapsedUs : -1.0;
         std::printf("[diag %02u:%02u:%02u.%03u +%llu ms] "
-            "packets=%u submitted=%u silent=%u discontinuity=%u timestampErrors=%u positionJumps=%u gapFrames=%llu "
-            "queueEmpty=%u maxQueued=%u queueFull=%u oversized=%u droppedFrames=%llu intentionalQuiet=%u "
-            "submitErrors=%u captureErrors=%u maxLoopUs=%llu maxRouteUs=%llu maxBridgeAgeMs=%llu "
+            "packets=%u submitted=%u silent=%u discontinuity=%u timestampErrors=%u positionJumps=%u repeatedPositions=%u gapFrames=%llu "
+            "underruns=%u maxQueued=%u maxQueuedFrames=%u prerollFrames=%u queueFull=%u oversized=%u droppedFrames=%llu intentionalQuiet=%u "
+            "submitErrors=%u captureErrors=%u eventWakes=%u timeoutWakes=%u maxLoopUs=%llu maxProcessUs=%llu maxRouteUs=%llu maxBridgeAgeMs=%llu "
             "systemCpuPct=%.1f helperCpuPctOfOneCore=%.1f\n",
             clock.wHour, clock.wMinute, clock.wSecond, clock.wMilliseconds, micros(current - start) / 1000,
-            count.packets, count.submitted, count.silent, count.discontinuities, count.timestampErrors,
-            count.jumps, count.gapFrames, count.queueEmpty, count.queueMax, count.queueFull,
-            count.oversized, count.droppedFrames, count.quiet, count.submitErrors, count.captureErrors,
-            count.maxLoopUs, count.maxRouteUs, count.maxBridgeMs, systemPercent, helperPercent);
-        count = {};
+            logged.packets, logged.submitted, logged.silent, logged.discontinuities, logged.timestampErrors,
+            logged.jumps, logged.repeatedPositions, logged.gapFrames, logged.underruns, logged.queueMax,
+            logged.queueMaxFrames, logged.prerollFrames, logged.queueFull, logged.oversized, logged.droppedFrames,
+            logged.quiet, logged.submitErrors, logged.captureErrors, logged.eventWakes, logged.timeoutWakes,
+            logged.maxLoopUs, logged.maxProcessUs, logged.maxRouteUs, logged.maxBridgeMs, systemPercent, helperPercent);
+        if (logged.decoderWaits || logged.decoderBusy)
+            std::printf("[folder] decoderWaits=%u decoderBusy=%u\n", logged.decoderWaits, logged.decoderBusy);
         lastReport = current;
         initialCpu = cpu;
     }
@@ -124,7 +139,9 @@ private:
     }
 
     CpuTimes initialCpu;
-    UINT64 frequency = 0, start = 0, lastReport = 0, previousLoop = 0;
-    UINT64 expectedPosition = 0, lastOutput = 0;
-    bool havePosition = false, hasOutput = false;
+    Counts reportCount{};
+    std::atomic<bool> pending{false};
+    UINT64 frequency = 0, start = 0, snapshotAt = 0, reportAt = 0, lastReport = 0, previousLoop = 0;
+    UINT64 expectedPosition = 0, lastPosition = 0;
+    bool havePosition = false;
 };

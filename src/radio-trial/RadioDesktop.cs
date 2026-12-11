@@ -102,7 +102,15 @@ internal static class RadioDesktop {
     }
 
     // The pause flag is separate from the spatial audio and radio-selection state.
-    static void WatchGamePause(MemoryMappedViewAccessor view, ManualResetEvent stop, Func<GlobalSystemMediaTransportControlsSession,bool> filter) {
+    static EventWaitHandle OpenTransportEvent(int pid) {
+        try { return new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\SpotifyRadio-Transport-"+pid); }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (WaitHandleCannotBeOpenedException) { return null; }
+        catch (IOException) { return null; }
+    }
+
+    static void WatchGamePause(MemoryMappedViewAccessor view, ManualResetEvent stop,
+                               EventWaitHandle transportReady, Func<GlobalSystemMediaTransportControlsSession,bool> filter) {
         try {
             var request=GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask();
             if(!request.Wait(4000)) { Note("Spotify pause control initialization timed out.");return; }
@@ -111,7 +119,8 @@ internal static class RadioDesktop {
             Task<bool> pendingPause=null;
             bool inMenu=false, sawPaused=false;
             int lastGameState=0, lastCommand=0;
-            while(!stop.WaitOne(100)) {
+            var wakes = transportReady == null ? new WaitHandle[]{stop} : new WaitHandle[]{stop,transportReady};
+            while(WaitHandle.WaitAny(wakes,100)!=0) {
                 int gameState=view.ReadInt32(28);
                 if(gameState!=lastGameState) {
                     Note(gameState==2 ? "Game pause/map opened." :
@@ -502,6 +511,7 @@ internal static class RadioDesktop {
                                 return 0;
                             }
                             var stop=new ManualResetEvent(false);
+                            var transportReady=OpenTransportEvent(pid);
                             var filter=SessionFilter(folder);
                             var metadata=new Thread(()=>TrackWatcher(name,stop,filter,card.Enabled,
                                 String.Equals(Option(folder,"Source","Mode","app"),"external",StringComparison.OrdinalIgnoreCase) ?
@@ -509,7 +519,7 @@ internal static class RadioDesktop {
                                 Option(folder,"UI","MediaNotices","0")=="1"));
                             metadata.IsBackground=true;
                             metadata.Start();
-                            var pause=new Thread(()=>WatchGamePause(view,stop,filter));
+                            var pause=new Thread(()=>WatchGamePause(view,stop,transportReady,filter));
                             pause.IsBackground=true;
                             pause.Start();
                             try {
@@ -518,6 +528,7 @@ internal static class RadioDesktop {
                             } finally {
                                 stop.Set();
                                 bool pauseStopped=pause.Join(1100);
+                                if(pauseStopped&&transportReady!=null)transportReady.Dispose();
                                 if(metadata.Join(1000)&&pauseStopped)stop.Dispose();
                             }
                         }

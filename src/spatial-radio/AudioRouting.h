@@ -39,6 +39,40 @@ public:
 
     bool autoRouting() const { return source_.mode == AudioSource::Mode::Spotify && manualSink_.empty(); }
 
+    bool repairOwnSpotifyOutput(IMMDeviceEnumerator& devices) {
+        if (source_.mode != AudioSource::Mode::Spotify || manualSink_.empty() || !allowUnmuted_) return true;
+        if (inspect(devices).sink == manualSink_) return true;
+        if (!activatePolicy()) return false;
+
+        // Windows can retain a separate mixer assignment for each installed helper path.
+        // Only reset this helper's roles that point to the output just confirmed for Spotify.
+        const DWORD process = GetCurrentProcessId();
+        const auto conflicting = policyEndpoint(manualSink_);
+        std::array<std::wstring, ERole_enum_count> previous;
+        unsigned roles = 0;
+        for (int role = eConsole; role < ERole_enum_count; ++role) {
+            auto& route = previous[role];
+            if (!get(process, static_cast<ERole>(role), route)) return false;
+            if (_wcsicmp(route.c_str(), conflicting.c_str()) == 0) roles |= 1u << role;
+        }
+        if (!roles) return false;
+
+        unsigned cleared = 0;
+        for (int role = eConsole; role < ERole_enum_count; ++role) {
+            const unsigned bit = 1u << role;
+            if (!(roles & bit)) continue;
+            if (!set(process, static_cast<ERole>(role), {})) {
+                for (int restoreRole = eConsole; restoreRole < role; ++restoreRole) {
+                    if (cleared & (1u << restoreRole))
+                        set(process, static_cast<ERole>(restoreRole), previous[restoreRole]);
+                }
+                return false;
+            }
+            cleared |= bit;
+        }
+        return true;
+    }
+
     bool confirmAssignedRoute(IMMDeviceEnumerator& devices, const wchar_t* settings) const {
         const auto state = inspect(devices);
         if (!state.sessionsComplete || state.observedAlternative.empty()) {
@@ -152,7 +186,7 @@ public:
         if (image.empty()) return false;
         if (changed_) return sink == sink_ && image == image_;
         if (!activatePolicy()) return false;
-        target_ = LR"(\\?\SWD#MMDEVAPI#)" + sink + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+        target_ = policyEndpoint(sink);
         pid_ = pid;
         image_ = image;
         sink_ = sink;
@@ -219,6 +253,10 @@ public:
 
 private:
     AudioSource source_;
+    static std::wstring policyEndpoint(const std::wstring& endpoint) {
+        return LR"(\\?\SWD#MMDEVAPI#)" + endpoint + L"#{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+    }
+
     bool saveRecovery() const {
         constexpr wchar_t section[] = L"PendingSpotifyRestore";
         const bool written = WritePrivateProfileStringW(section, L"Image", image_.c_str(), journal_.c_str()) &&

@@ -3,7 +3,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { installationLayout, runSetup } from '../Install.mjs';
+import { configureMusicFolder, configureSource, installationLayout, runSetup } from '../Install.mjs';
 import { digest, SetupTransaction, withLock } from './setup-transaction.mjs';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -88,6 +88,63 @@ function addVise(runner) {
     return load;
 }
 
+async function missingOwnership(fixture, removeRecord) {
+    const options = await settings(fixture);
+    const ownerFile = path.join(fixture.game, 'SpotifyRadio-game.json');
+    const first = () => installationLayout(fixture.vice);
+    const second = () => installationLayout(fixture.vise);
+    await runSetup('install', first(), fixture.game, options);
+    await runSetup('install', second(), fixture.game, options);
+    const ownerRecord = JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    const sharedFiles = resourceNames.flatMap(name =>
+        [path.join(fixture.game, name), path.join(fixture.game, name + '.spotify-radio-original')]);
+    const expected = await Promise.all(sharedFiles.map(digest));
+    const originalIni = path.join(first().mods, 'SpotifyRadio.ini');
+    fs.appendFileSync(originalIni, '; retain selected music');
+    const iniHash = await digest(originalIni);
+    if (removeRecord) fs.unlinkSync(ownerFile);
+    else fs.writeFileSync(ownerFile, JSON.stringify({...ownerRecord, owners: [fixture.vise]}));
+    const destination = addVise(fixture.vice);
+    const update = () => runSetup('update', first(), fixture.game, {...options, requestedLoader:'vise'});
+    const original = fs.readFileSync(sharedFiles[0]);
+    fs.appendFileSync(sharedFiles[0], ' foreign edit');
+    await assert.rejects(update, /Game resource was changed/);
+    fs.writeFileSync(sharedFiles[0], original);
+    assert.match(await update(), /Recovered this runner registration/);
+    const recovered = () => JSON.parse(fs.readFileSync(ownerFile, 'utf8'));
+    assert.equal(recovered().version, 2);
+    assert.deepEqual(recovered().owners, removeRecord ? [fixture.vice] : [fixture.vise, fixture.vice]);
+    assert.equal(await digest(path.join(destination, 'SpotifyRadio.ini')), iniHash);
+    assert.match(await runSetup('uninstall', first(), fixture.game, options), /Uninstalled this runner only/);
+    assert.equal(await digest(path.join(destination, 'SpotifyRadio.ini')), iniHash);
+    assert(existsMod(second(), 'SpotifyRadioVise.asi'));
+    assert.match(await runSetup('uninstall', second(), fixture.game, options), /Uninstalled this runner only/);
+    assert.equal(recovered().version, 2);
+    assert.deepEqual(recovered().owners, []);
+    assert.deepEqual(await Promise.all(sharedFiles.map(digest)), expected);
+    await runSetup('install', second(), fixture.game, options);
+    assert.equal(recovered().version, 2);
+    assert.match(await runSetup('uninstall', second(), fixture.game, options), /Uninstalled this runner only/);
+    assert.deepEqual(await Promise.all(sharedFiles.map(digest)), expected);
+}
+
+function existsMod(layout, filename) {
+    return fs.existsSync(path.join(layout.mods, filename));
+}
+
+async function missingBackup(fixture) {
+    const options = await settings(fixture);
+    const runner = () => installationLayout(fixture.vice);
+    await runSetup('install', runner(), fixture.game, options);
+    const resource = path.join(fixture.game, resourceNames[0]);
+    const otherBackup = path.join(fixture.game, resourceNames[1] + '.spotify-radio-original');
+    const expected = await Promise.all([resource, otherBackup].map(digest));
+    fs.unlinkSync(resource + '.spotify-radio-original');
+    assert.match(await runSetup('uninstall', runner(), fixture.game, options), /Uninstalled this runner only/);
+    assert.deepEqual(await Promise.all([resource, otherBackup].map(digest)), expected);
+    assert(!existsMod(runner(), 'zSpotifyRadioTrial.dll'));
+}
+
 async function selectionAndMigration(fixture) {
     const options = await settings(fixture);
     const root = fixture.vice;
@@ -127,32 +184,55 @@ async function selectionAndMigration(fixture) {
     fs.writeFileSync(unmanaged, 'unmanaged fixture');
     const unchanged = [...locals, vicePath, core, proxy, unmanaged];
     const prior = await Promise.all(unchanged.map(digest));
-    fs.appendFileSync(path.join(newMods, 'SpotifyRadio.ini'), '; custom settings');
+    const localIni = Buffer.from('\uFEFF[Source]\r\nMode=folder\r\nFolder=C:\\Música\\Canciones de José\r\n' +
+        '[Spatial]\r\nRadioVolume=0.42\r\n[Card]\r\nEnabled=0\r\n', 'utf16le');
+    fs.writeFileSync(path.join(newMods, 'SpotifyRadio.ini'), localIni);
     const custom = await digest(path.join(newMods, 'SpotifyRadio.ini'));
-    fs.writeFileSync(path.join(oldMods, 'SpotifyRadio.ini'), '; different settings');
-    await assert.rejects(runSetup('update', installationLayout(root), fixture.game, {...options, requestedLoader: 'vicehook'}), /different SpotifyRadio.ini/);
-    assert.equal(fs.readFileSync(path.join(oldMods, 'SpotifyRadio.ini'), 'utf8'), '; different settings');
+    const oldIni = path.join(oldMods, 'SpotifyRadio.ini');
+    fs.writeFileSync(oldIni, '; other settings');
+    await assert.rejects(runSetup('update', installationLayout(root), fixture.game, {
+        ...options, requestedLoader: 'vicehook',
+        beforeCommit() { fs.appendFileSync(oldIni, ' modified concurrently'); },
+    }), /SpotifyRadio.ini changed while preparing/);
+    assert.equal(fs.readFileSync(oldIni, 'utf8'), '; other settings modified concurrently');
+    assert(!fs.readdirSync(oldMods).some(name => name.startsWith('SpotifyRadio.ini.backup-')));
     assert.equal(tracked().loader, 'vise');
-    fs.unlinkSync(path.join(oldMods, 'SpotifyRadio.ini'));
     await assert.rejects(runSetup('update', installationLayout(root), fixture.game, {...options, requestedLoader: 'auto'}), /explicitly/);
-    const migrate = async (loader, target, previous, installed, retired) => {
-        await runSetup('update', installationLayout(root), fixture.game, {...options, requestedLoader: loader});
+    const backups = new Map();
+    const migrate = async (loader, target, previous, installed, retired, conflictingIni) => {
+        const incoming = path.join(target, 'SpotifyRadio.ini');
+        fs.writeFileSync(incoming, conflictingIni);
+        const report = await runSetup('update', installationLayout(root), fixture.game, {...options, requestedLoader: loader});
+        if (conflictingIni.equals(localIni)) assert(!report.includes('Destination INI backup: '));
+        else {
+            const line = report.split('\n').find(line => line.startsWith('Destination INI backup: '));
+            assert(line);
+            const backup = line.slice('Destination INI backup: '.length);
+            assert.equal(path.dirname(backup), target);
+            assert.match(path.basename(backup), /^SpotifyRadio\.ini\.backup-[0-9a-f-]{36}\.bak$/);
+            assert(!backups.has(backup));
+            backups.set(backup, conflictingIni);
+        }
+        for (const [backup, expected] of backups) assert.deepEqual(fs.readFileSync(backup), expected);
         assert.equal(tracked().loader, loader);
         assert.equal(installationLayout(root).mods, target);
         assert(fs.existsSync(path.join(target, installed)));
         for (const name of [retired, 'SpotifySpatialAudio.exe', 'SpotifyRadioMetadata.exe', 'SpotifyRadio.ini'])
             assert(!fs.existsSync(path.join(previous, name)), name);
-        assert.equal(await digest(path.join(target, 'SpotifyRadio.ini')), custom);
+        assert.deepEqual(fs.readFileSync(incoming), localIni);
         assert.deepEqual(await Promise.all(unchanged.map(digest)), prior);
     };
-    await migrate('vicehook', oldMods, newMods, 'zSpotifyRadioTrial.dll', 'SpotifyRadioVise.asi');
-    await migrate('vise', newMods, oldMods, 'SpotifyRadioVise.asi', 'zSpotifyRadioTrial.dll');
+    await migrate('vicehook', oldMods, newMods, 'zSpotifyRadioTrial.dll', 'SpotifyRadioVise.asi', Buffer.from('; old ViceHook'));
+    await migrate('vise', newMods, oldMods, 'SpotifyRadioVise.asi', 'zSpotifyRadioTrial.dll', Buffer.from('; old VISE'));
+    await migrate('vicehook', oldMods, newMods, 'zSpotifyRadioTrial.dll', 'SpotifyRadioVise.asi', Buffer.from('; newer ViceHook'));
+    await migrate('vise', newMods, oldMods, 'SpotifyRadioVise.asi', 'zSpotifyRadioTrial.dll', localIni);
     await runSetup('update', installationLayout(root), fixture.game, options);
     assert.equal(tracked().loader, 'vise');
     fs.unlinkSync(core);
     await runSetup('uninstall', installationLayout(root), fixture.game, options);
     assert(!fs.existsSync(path.join(newMods, 'SpotifyRadioVise.asi')));
     assert.equal(await digest(path.join(newMods, 'SpotifyRadio.ini')), custom);
+    for (const [backup, expected] of backups) assert.deepEqual(fs.readFileSync(backup), expected);
     for (const [index, file] of locals.slice(0, 4).entries()) assert.equal(await digest(file), prior[index]);
     await runSetup('uninstall', installationLayout(fixture.vise), fixture.game, options);
 }
@@ -162,6 +242,7 @@ async function recur(root) {
     const options = await settings(fixture);
     const rename = fs.renameSync;
     const phase = process.argv[4];
+    const migration = phase.startsWith('migration');
     if (phase === 'prepare') options.patchResource = (_item, stage) => {
         fs.writeFileSync(stage, 'partially staged');
         process.exit(80);
@@ -169,11 +250,12 @@ async function recur(root) {
     else fs.renameSync = (from, to) => {
         rename(from, to);
         if (phase==='migration' && path.basename(from)==='zSpotifyRadioTrial.dll' ||
+            (phase==='migration-ini' || phase==='migration-ini-back') && path.basename(to).startsWith('SpotifyRadio.ini.backup-') ||
             (phase==='restore' ? from.endsWith('.spotify-radio-original') : to.endsWith('.spotify-radio-original'))) process.exit(80);
     };
     await withLock(fixture.vice, () => withLock(fixture.game,
-        () => runSetup(phase==='migration'?'update':phase==='restore'?'uninstall':'install', installationLayout(fixture.vice), fixture.game,
-            {...options, requestedLoader:phase==='migration'?'vise':undefined})));
+        () => runSetup(migration?'update':phase==='restore'?'uninstall':'install', installationLayout(fixture.vice), fixture.game,
+            {...options, requestedLoader:migration ? phase==='migration-ini-back' ? 'vicehook' : 'vise' : undefined})));
 }
 
 if (process.argv[2] === '--interrupt') await recur(process.argv[3]);
@@ -182,26 +264,134 @@ else {
     try {
         await test(await create(path.join(root, 'lifecycle')));
         await selectionAndMigration(await create(path.join(root, 'loader-selection')));
-        for (const phase of ['prepare', 'move', 'restore', 'migration']) {
+        await missingOwnership(await create(path.join(root, 'missing-shared-manifest')), true);
+        await missingOwnership(await create(path.join(root, 'missing-shared-owner')), false);
+        await missingBackup(await create(path.join(root, 'missing-original-backup')));
+        const music = await create(path.join(root, 'music-selection'));
+        addVise(music.vice);
+        const musicDir = path.join(root, 'Música de prueba');
+        fs.mkdirSync(musicDir);
+        const musicOptions = await settings(music);
+        await runSetup('install', installationLayout(music.vice), music.game,
+            {...musicOptions, requestedLoader:'vicehook'});
+        for (const loader of ['vicehook', 'vise']) {
+            if (loader === 'vise') await runSetup('update', installationLayout(music.vice), music.game,
+                {...musicOptions, requestedLoader:loader});
+            const layout = installationLayout(music.vice);
+            const ini = path.join(layout.mods, 'SpotifyRadio.ini');
+            await assert.rejects(configureMusicFolder(layout, path.join(root, 'absent'), () => {}), /existing music folder/);
+            fs.writeFileSync(ini, '[Source]\r\nMode=app\r\n');
+            await assert.rejects(configureSource(layout, 'folder', undefined, () => {}), /existing music folder/);
+            assert.equal(fs.readFileSync(ini, 'utf8'), '[Source]\r\nMode=app\r\n');
+            const remaining = 'Shuffle=0\r\nSubfolders=1\r\nExecutablePath=C:\\Música\\app.exe\r\n' +
+                '[Spatial]\r\nMaxDistance=35\r\nRadioVolume=0.42\r\n[Card]\r\nEnabled=1\r\n[Controls]\r\nNextKey=75\r\n' +
+                '[AudioRouting]\r\nConfirmSilentEndpoint=1\r\n[Perfil]\r\nNombre=Configuración de José\r\n';
+            const original = '; selección anterior\r\n[Source]\r\nMode=app\r\nFolder=C:\\antes\r\n' + remaining;
+            const expected = original.replace('Mode=app\r\nFolder=C:\\antes', 'Mode=folder\r\nFolder=' + musicDir);
+            const variants = [Buffer.from(original, 'utf8'), Buffer.from('\uFEFF' + original, 'utf8'),
+                Buffer.from('\uFEFF' + original, 'utf16le'), Buffer.from('\uFEFF' + original, 'utf16le').swap16()];
+            if (process.platform === 'win32') {
+                const codePage = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+                    '[Text.Encoding]::Default.CodePage'], {encoding: 'utf8', windowsHide: true}).stdout?.trim();
+                if (codePage === '1252') variants.push(Buffer.from(original, 'latin1'));
+            }
+            for (const bytes of variants) {
+                fs.writeFileSync(ini, bytes);
+                await withLock(layout.root, () => configureMusicFolder(layout, musicDir, () => {}));
+                assert.deepEqual(fs.readFileSync(ini), Buffer.from('\uFEFF' + expected, 'utf16le'));
+            }
+            const saved = fs.readFileSync(ini);
+            await withLock(layout.root, () => configureSource(layout, 'app', undefined, () => {}));
+            const spotify = Buffer.from('\uFEFF' + expected.replace('Mode=folder', 'Mode=app'), 'utf16le');
+            assert.deepEqual(fs.readFileSync(ini), spotify);
+            await withLock(layout.root, () => configureSource(layout, 'app', undefined, () => {}));
+            assert.deepEqual(fs.readFileSync(ini), spotify);
+            const report = spawnSync(process.execPath, ['Install.mjs', 'status', layout.root], {encoding:'utf8'});
+            assert.equal(report.status, 0, report.stderr);
+            const {sourceMode, musicFolder} = JSON.parse(report.stdout);
+            assert.equal(sourceMode, 'app');
+            assert.equal(musicFolder, fs.realpathSync(musicDir));
+            await withLock(layout.root, () => configureSource(layout, 'folder', undefined, () => {}));
+            assert.deepEqual(fs.readFileSync(ini), saved);
+            await assert.rejects(withLock(layout.root, () => configureSource(layout, 'app', undefined, () => {
+                throw new Error('Runner started while switching source');
+            })), /Runner started/);
+            assert.deepEqual(fs.readFileSync(ini), saved);
+            await assert.rejects(withLock(layout.root, () => configureMusicFolder(layout, musicDir, () => {
+                throw new Error('Runner started while saving');
+            })), /Runner started/);
+            assert.deepEqual(fs.readFileSync(ini), saved);
+        }
+        const upgraded = installationLayout(music.vice);
+        const helper = path.join(upgraded.mods, 'SpotifySpatialAudio.exe');
+        const ini = path.join(upgraded.mods, 'SpotifyRadio.ini');
+        const iniHash = await digest(ini);
+        const previousAudio = process.env.SPOTIFY_RADIO_LEGACY_AUDIO_FIXTURE;
+        const verifiedInstalledHash = upgraded.manifest.mods['SpotifySpatialAudio.exe'];
+        upgraded.manifest.mods['SpotifySpatialAudio.exe'] =
+            '3fa068b16e490aeb9b4044fc026cd302df7e833413dbe41b388f9034f9c855fd';
+        fs.writeFileSync(upgraded.journal, JSON.stringify(upgraded.manifest));
+        const updateMusic = () => runSetup('update', installationLayout(music.vice), music.game, {...musicOptions, requestedLoader:'vise'});
+        await assert.rejects(updateMusic, /Installed file was changed: SpotifySpatialAudio\.exe/);
+        if (previousAudio) {
+            assert.equal(await digest(previousAudio), 'ae5d76dd059899f5947237d845879bb20fd687ada3d1c4de6fb382c0b1d31520');
+            fs.copyFileSync(previousAudio, helper);
+            await assert.rejects(runSetup('uninstall', installationLayout(music.vice), music.game, musicOptions),
+                /Installed file was changed: SpotifySpatialAudio\.exe/);
+            await updateMusic();
+            assert.equal(await digest(helper), verifiedInstalledHash);
+            assert.equal(installationLayout(music.vice).manifest.mods['SpotifySpatialAudio.exe'], verifiedInstalledHash);
+        }
+        assert.equal(await digest(ini), iniHash);
+        for (const phase of ['prepare', 'move', 'restore', 'migration', 'migration-ini', 'migration-ini-back']) {
             const fixture = await create(path.join(root, phase));
             const options = await settings(fixture);
-            if (phase==='migration') addVise(fixture.vice);
-            if (['restore','migration'].includes(phase)) await runSetup('install', installationLayout(fixture.vice), fixture.game, {...options, requestedLoader:'vicehook'});
+            const migrating = phase.startsWith('migration');
+            const reverse = phase === 'migration-ini-back';
+            const conflicting = phase.startsWith('migration-ini');
+            const vice = path.join(fixture.vice, 'mods');
+            const vise = migrating ? addVise(fixture.vice) : null;
+            if (phase === 'restore' || migrating)
+                await runSetup('install', installationLayout(fixture.vice), fixture.game, {...options, requestedLoader:reverse?'vise':'vicehook'});
+            const from = reverse ? vise : vice, to = reverse ? vice : vise;
+            const originalSource = Buffer.from('\uFEFF[Source]\r\nMode=folder\r\nFolder=C:\\Música de prueba\\Noche\r\n', 'utf16le');
+            const originalDestination = Buffer.from('[Source]\nMode=app\n');
+            if (conflicting) {
+                fs.writeFileSync(path.join(from, 'SpotifyRadio.ini'), originalSource);
+                fs.writeFileSync(path.join(to, 'SpotifyRadio.ini'), originalDestination);
+            }
             const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--interrupt', fixture.root, phase], {encoding: 'utf8'});
             assert.equal(child.status, 80, child.stderr);
-            await withLock(fixture.vice, () => withLock(fixture.game,
-                async () => assert.equal(await SetupTransaction.recover(fixture.vice, fixture.game), true)));
-            assert.equal(Boolean(installationLayout(fixture.vice).manifest), phase === 'move' || phase === 'migration');
-            if (phase==='migration') {
-                assert.equal(installationLayout(fixture.vice).manifest.loader, 'vise');
-                assert(!fs.existsSync(path.join(fixture.vice, 'mods/zSpotifyRadioTrial.dll')));
-                assert(fs.existsSync(path.join(fixture.vice, 'plugins/SpotifyRadioVise.asi')));
+            if (phase === 'migration-ini') {
+                const journal = JSON.parse(fs.readFileSync(path.join(fixture.game, 'SpotifyRadio-game-transaction.json'), 'utf8'));
+                const backup = journal.moves.find(({to}) => path.basename(to).startsWith('SpotifyRadio.ini.backup-')).to;
+                fs.appendFileSync(backup, ' foreign edit');
+                await assert.rejects(withLock(fixture.vice, () => withLock(fixture.game,
+                    () => SetupTransaction.recover(fixture.vice, fixture.game))), /Transaction file changed/);
+                fs.writeFileSync(backup, originalDestination);
+            }
+            let recoveredPlan;
+            await withLock(fixture.vice, () => withLock(fixture.game, async () => {
+                assert.equal(await SetupTransaction.recover(fixture.vice, fixture.game, plan => { recoveredPlan = plan; }), true);
+            }));
+            assert.equal(Boolean(installationLayout(fixture.vice).manifest), phase === 'move' || migrating);
+            if (migrating) {
+                assert.equal(installationLayout(fixture.vice).manifest.loader, reverse ? 'vicehook' : 'vise');
+                assert(!fs.existsSync(path.join(from, reverse ? 'SpotifyRadioVise.asi' : 'zSpotifyRadioTrial.dll')));
+                assert(fs.existsSync(path.join(to, reverse ? 'zSpotifyRadioTrial.dll' : 'SpotifyRadioVise.asi')));
+            }
+            if (conflicting) {
+                const backup = recoveredPlan.moves.find(({to}) => path.basename(to).startsWith('SpotifyRadio.ini.backup-')).to;
+                assert.equal(path.dirname(backup), to);
+                assert.deepEqual(fs.readFileSync(backup), originalDestination);
+                assert.deepEqual(fs.readFileSync(path.join(to, 'SpotifyRadio.ini')), originalSource);
+                assert(!fs.existsSync(path.join(from, 'SpotifyRadio.ini')));
             }
             assert(!fs.existsSync(path.join(fixture.game, 'SpotifyRadio-game-transaction.json')));
             if (phase==='restore') {
                 for (const [name, sha] of options.resourceList) assert.equal(await digest(path.join(fixture.game, name)), sha);
             }
         }
-        console.log('Installer fixtures passed: shared install, update, uninstall, original hashes, foreign edits, loader selection, two-way migration and interrupted recovery.');
+        console.log('Installer fixtures passed: shared install, update, uninstall, original hashes, foreign edits, Unicode settings, two-way INI backup and interrupted migration recovery.');
     } finally { fs.rmSync(root, {recursive: true, force: true}); }
 }

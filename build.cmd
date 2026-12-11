@@ -32,5 +32,7 @@ cl /nologo /W4 /EHsc /std:c++17 /O2 /MT "%SOURCES%\spatial-radio\SpatialAudio.cp
 copy /y "..\config\SpotifyRadio.ini" "mods\SpotifyRadio.ini" >nul || exit /b 1
 cl /nologo /EHsc /std:c++17 /O2 /MT "..\tools\verify-vise.cpp" /link /OUT:verify-vise.exe || exit /b 1
 verify-vise.exe || exit /b 1
+cl /nologo /W4 /EHsc /std:c++17 /O2 /MT "..\tools\verify-metadata.cpp" /link /OUT:verify-metadata.exe || exit /b 1
+verify-metadata.exe || exit /b 1
 start "" /wait "mods\SpotifyRadioMetadata.exe" --self-test
 exit /b %ERRORLEVEL%

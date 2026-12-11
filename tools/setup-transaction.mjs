@@ -155,7 +155,7 @@ export class SetupTransaction {
         this.discard();
     }
 
-    static async recover(root, game) {
+    static async recover(root, game, onCommitted = () => {}) {
         const filename = path.join(game ?? root, game ? 'SpotifyRadio-game-transaction.json' : 'SpotifyRadio-transaction.json');
         if (!exists(filename)) return false;
         const plan = readJson(filename);
@@ -165,8 +165,10 @@ export class SetupTransaction {
         const recover = async () => {
             const operation = new SetupTransaction(runner, game);
             operation.plan = plan;
-            if (plan.ready) await operation.finish(true);
-            else operation.discard();
+            if (plan.ready) {
+                await operation.finish(true);
+                onCommitted(plan);
+            } else operation.discard();
         };
         if (root === runner) await recover();
         else await withLock(runner, recover);
