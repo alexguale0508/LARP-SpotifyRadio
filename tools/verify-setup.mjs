@@ -3,7 +3,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { configureMusicFolder, configureSource, configureYtmPreferences, installationLayout, runSetup } from '../Install.mjs';
+import { configureMusicFolder, configureSource, configureYtmPreferences, configureYtmOptions, installationLayout, runSetup } from '../Install.mjs';
 import { digest, SetupTransaction, withLock } from './setup-transaction.mjs';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -320,6 +320,7 @@ else {
             const {sourceMode, musicFolder} = JSON.parse(report.stdout);
             assert.equal(sourceMode, 'app');
             assert.equal(musicFolder, fs.realpathSync(musicDir));
+            await assert.rejects(configureYtmOptions(layout, '1,1,80', () => {}), /Select YTMDesktop/);
             await withLock(layout.root, () => configureSource(layout, 'ytmdesktop', undefined, () => {}));
             await withLock(layout.root, () => configureYtmPreferences(layout, true, true, () => {}));
             const ytmIni = fs.readFileSync(ini, 'utf16le');
@@ -335,6 +336,19 @@ else {
             assert.equal(ytmStatus.sourceMode, 'ytmdesktop');
             assert.equal(ytmStatus.ytmAutoplay, true);
             assert.equal(ytmStatus.ytmPopups, true);
+            assert.equal(ytmStatus.ytmMasterVolume, 135);
+            fs.writeFileSync(ini, Buffer.from(ytmIni.replace('MasterVolume=135', 'MasterVolume=75.5 ; custom'), 'utf16le'));
+            await withLock(layout.root, () => configureYtmPreferences(layout, false, true, () => {}));
+            assert.match(fs.readFileSync(ini, 'utf16le'), /MasterVolume=75\.5 ; custom/);
+            assert.equal(JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs', 'status', layout.root], {encoding:'utf8'}).stdout).ytmMasterVolume, 76);
+            await withLock(layout.root, () => configureYtmOptions(layout, '1,0', () => {}));
+            assert.match(fs.readFileSync(ini, 'utf16le'), /MasterVolume=75\.5 ; custom/);
+            await assert.rejects(configureYtmOptions(layout, '1,1,201', () => {}), /Invalid YTMDesktop preference/);
+            await withLock(layout.root, () => configureYtmOptions(layout, '1,1,140', () => {}));
+            assert.match(fs.readFileSync(ini, 'utf16le'), /MasterVolume=140/);
+            assert.match(fs.readFileSync(ini, 'utf16le'), /RadioVolume=0\.42/);
+            await withLock(layout.root, () => configureYtmPreferences(layout, true, true, () => {}, 135));
             await withLock(layout.root, () => configureSource(layout, 'app', undefined, () => {}));
             const backToSpotify = fs.readFileSync(ini, 'utf16le');
             assert.match(backToSpotify, /Mode=app/i);

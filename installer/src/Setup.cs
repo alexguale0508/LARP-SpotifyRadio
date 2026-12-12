@@ -456,11 +456,11 @@ sealed class Setup : Form
         verify.Click += async (sender, e) => await Operate("verify-audio");
         setupAudio.Click += async (sender, e) => await ScanAudio();
         source.SelectionChangeCommitted += async (sender, e) => await SwitchSource();
-        ytmAutoplay.CheckedChanged += async (sender, e) => { if (!changingYtmOptions) await SaveYtmOptions(); };
-        ytmPopups.CheckedChanged += async (sender, e) => { if (!changingYtmOptions) await SaveYtmOptions(); };
+        ytmAutoplay.CheckedChanged += async (sender, e) => { if (!changingYtmOptions) await SaveYtmOptions(false); };
+        ytmPopups.CheckedChanged += async (sender, e) => { if (!changingYtmOptions) await SaveYtmOptions(false); };
         ytmVolume.ValueChanged += (sender, e) => UpdateYtmVolumeLabel();
-        ytmVolume.MouseUp += async (sender, e) => await SaveYtmOptions();
-        ytmVolume.KeyUp += async (sender, e) => await SaveYtmOptions();
+        ytmVolume.MouseUp += async (sender, e) => await SaveYtmOptions(true);
+        ytmVolume.KeyUp += async (sender, e) => await SaveYtmOptions(true);
         musicFolder.LinkClicked += async (sender, e) => await ChooseMusicFolder();
         diagnose.Click += async (sender, e) => await ExportDiagnostics();
     }
@@ -701,10 +701,12 @@ sealed class Setup : Form
         else if (!Same(layout.sourceMode, mode)) await SaveSource("source", mode, local);
     }
 
-    async Task SaveYtmOptions()
+    async Task SaveYtmOptions(bool changeVolume)
     {
         if (busy || layout == null || !layout.installed || !Same(layout.sourceMode, "ytmdesktop")) return;
-        string value = (ytmAutoplay.Checked ? "1" : "0") + "," + (ytmPopups.Checked ? "1" : "0") + "," + ytmVolume.Value;
+        if (changeVolume && ytmVolume.Value == layout.ytmMasterVolume) return;
+        string value = (ytmAutoplay.Checked ? "1" : "0") + "," + (ytmPopups.Checked ? "1" : "0");
+        if (changeVolume) value += "," + ytmVolume.Value.ToString(CultureInfo.InvariantCulture);
         Begin(T("Saving YTMDesktop preferences…", "Guardando las preferencias de YTMDesktop…"));
         try {
             await Task.Run(() => engine.Run("ytm-options", layout.root, value, null));

@@ -3,7 +3,8 @@ param(
     [string]$Node = (Get-Command node.exe).Source,
     [string]$TestTempRoot = $PSScriptRoot,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._-]*\.exe$')]
-    [string]$OutputName = 'SpotifyRadioSetup.exe'
+    [string]$OutputName = 'SpotifyRadioSetup.exe',
+    [switch]$VerifyAudio
 )
 $ErrorActionPreference = 'Stop'
 $record = (Get-Content -LiteralPath "$PSScriptRoot/third-party/Node-runtime.txt" -Raw).Trim() -split ' '
@@ -14,7 +15,8 @@ $null = New-Item -ItemType Directory -Path "$payload/engine","$PSScriptRoot/dist
 $sourceRoot = (Resolve-Path -LiteralPath $StableSource).Path
 Push-Location $sourceRoot
 try {
-    & cmd.exe /d /c build.cmd
+    if ($VerifyAudio) { & cmd.exe /d /c build.cmd --verify-audio }
+    else { & cmd.exe /d /c build.cmd }
     if ($LASTEXITCODE -ne 0) { throw 'Could not build Spotify Radio.' }
 } finally { Pop-Location }
 foreach ($item in 'Install.mjs','README.txt','INSTALL.txt','LICENSE','assets','tools') {

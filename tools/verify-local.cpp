@@ -38,24 +38,117 @@ static void verifyRenderQueue() {
 
 static void verifySpatialSampleAge() {
     SpatialBridge bridge{};
+    SpatialReader reader;
     const auto live = [&](ULONGLONG age) {
-        return currentSpatial(bridge, static_cast<ULONGLONG>(bridge.tick) + age).left != 0;
+        return reader.read(bridge, static_cast<ULONGLONG>(bridge.tick) + age).gain.left != 0;
     };
     assert(!live(0));
-    publishSpatial(bridge, {1, 1}, true, false, false, false, true, false, true);
+    publishSpatial(bridge, {1, 1}, true, false, false, false, true);
     assert(live(399) && live(900) && live(2200) && !live(2501));
+    // The writer updates mode and gain independently. The consumer must keep
+    // the last coherent state through an in-flight update.
+    const auto stable = bridge.mode;
+    InterlockedExchange(&bridge.mode, stable | spatialWriting | cinematicMode);
+    const auto pending = reader.read(bridge);
+    assert(pending.gain.left == 1 && !(pending.mode & cinematicMode));
+    InterlockedExchange(&bridge.mode, stable);
     setSpatialPause(bridge, 2);
-    assert(!live(900));
+    assert(!live(100) && !live(900));
+    setSpatialPause(bridge, 0);
+    assert(!live(150));
     setSpatialPause(bridge, 1);
-    publishSpatial(bridge, {1, 1}, true, false, false, true, true, false, true);
-    assert(!live(900));
+    assert(live(900));
+    publishSpatial(bridge, {}, true, false, false, true, true);
+    assert(!live(0) && !live(900));
     publishSpatial(bridge, {}, true, false, false, false, false);
     assert(!live(0));
-    publishSpatial(bridge, {1, 1}, true, false, false, false, true); // ViceHook.
-    assert(live(399) && !live(401));
+    publishSpatial(bridge, {}, true, false, false, false, true); // Retuning or stock power gate.
+    assert(!live(900));
     publishSpatial(bridge, {0.1f, 0.1f}, false, false, false, false, true); // Exterior.
     assert(live(399) && !live(401));
-    std::puts("Spatial sample age PASS: VISE cabin gaps, expiry, mute, pause and unchanged exterior/ViceHook expiry.");
+    std::puts("Spatial sample age PASS: coherent publication, bounded cabin gaps, exterior expiry, power, mute and pause.");
+}
+
+static void verifyGainParity(const std::wstring& root) {
+    using namespace spotify_radio;
+    const auto ini = root + L"\\volume.ini";
+    auto write = [&](const wchar_t* section, const wchar_t* key, const wchar_t* value) {
+        assert(WritePrivateProfileStringW(section, key, value, ini.c_str()));
+    };
+    write(L"Spatial", L"RadioVolume", L"0.75");
+    write(L"YTMDesktop", L"MasterVolume", L"75 ; numeric percent");
+    const auto almostEqual = [](float a, float b) { return std::abs(a - b) < 0.00001f; };
+    for (const auto source : {AudioSource::Mode::Spotify, AudioSource::Mode::YTMusicDesktop, AudioSource::Mode::Folder}) {
+        const auto settings = SpatialSettings::load(ini.c_str(), source);
+        assert(almostEqual(settings.radioVolume, 0.75f) && settings.range == 35.0f);
+        const unsigned frames = source == AudioSource::Mode::Folder ? 882 : 441;
+        const auto exterior = spatialGain({8, 0, 0}, {}, {}, {1, 0, 0}, false, true, settings.range);
+        assert(exterior.right > 0 &&
+               spatialGain({34.9f, 0, 0}, {}, {}, {1, 0, 0}, false, true, settings.range).right > 0 &&
+               spatialGain({35, 0, 0}, {}, {}, {1, 0, 0}, false, true, settings.range).right == 0);
+        SpatialProcessor reference(settings), viceHook(settings), vise(settings);
+        SpatialBridge regular{}, delayed{};
+        SpatialReader regularReader, delayedReader;
+        std::array<short, 1764> input{}, expected{}, outputVice{}, outputVise{};
+        double sumVice = 0, sumVise = 0;
+        int peak = 0, maxBoundary = 0;
+        short previousRight = 0;
+        for (unsigned block = 0; block < 420; ++block) {
+            const bool cabin = block < 260;
+            const bool dialogue = block >= 80 && block < 145;
+            const bool cinematic = block >= 170 && block < 195;
+            const auto gain = cabin ? StereoGain{1, 1} : exterior;
+            LONG flags = (cabin ? cabinMode : 0) | (dialogue ? dialogueMode : 0) | (cinematic ? cinematicMode : 0);
+            const auto age = cabin ? 80 + (block * 71ull) % 1531 : 80;
+            const int amplitude = block < 205 ? 9600 : 30400;
+            for (unsigned sample = 0; sample < 2 * frames; ++sample)
+                input[sample] = static_cast<short>(amplitude * std::sin(0.047 * (block * 2 * frames + sample)));
+            publishSpatial(regular, gain, cabin, dialogue, cinematic, false, true);
+            publishSpatial(delayed, gain, cabin, dialogue, cinematic, false, true);
+            const auto a = regularReader.read(regular, static_cast<ULONGLONG>(regular.tick) + 80);
+            const auto b = delayedReader.read(delayed, static_cast<ULONGLONG>(delayed.tick) + age);
+            if (age > spatialSampleMaxAge) assert(b.holdingCabin && !b.expiredAudible);
+            assert(reference.render(input.data(), expected.data(), frames, gain, flags));
+            assert(viceHook.render(input.data(), outputVice.data(), frames, a.gain, a.mode));
+            assert(vise.render(input.data(), outputVise.data(), frames, b.gain, b.mode));
+            assert(expected == outputVice && outputVice == outputVise);
+            if (block) maxBoundary = (std::max)(maxBoundary, std::abs(int(outputVise[1]) - previousRight));
+            previousRight = outputVise[2 * frames - 1];
+            for (unsigned i = 0; i < 2 * frames; ++i) {
+                sumVice += double(outputVice[i]) * outputVice[i];
+                sumVise += double(outputVise[i]) * outputVise[i];
+                peak = (std::max)(peak, std::abs(int(outputVise[i])));
+            }
+        }
+        assert(sumVice > 0 && peak <= static_cast<int>(0.94f * 32767) && maxBoundary < 4300);
+        std::printf("Volume parity PASS: source=%d ViceHook/VISE %.2f dB, peak=%d, max boundary=%d.\n",
+            static_cast<int>(source), 10 * std::log10(sumVise / sumVice), peak, maxBoundary);
+    }
+    const RadioVolumeSetting desktop(AudioSource::Mode::Spotify), ytm(AudioSource::Mode::YTMusicDesktop);
+    std::atomic<float> volume{desktop.read(ini.c_str())};
+    desktop.adjust(ini.c_str(), 0.05f, volume);
+    assert(almostEqual(volume.load(), 0.8f) && almostEqual(desktop.read(ini.c_str()), 0.8f));
+    assert(almostEqual(ytm.read(ini.c_str()), 0.75f));
+    volume.store(ytm.read(ini.c_str()));
+    ytm.adjust(ini.c_str(), 0.05f, volume);
+    assert(almostEqual(volume.load(), 0.8f) && almostEqual(ytm.read(ini.c_str()), 0.8f));
+    write(L"YTMDesktop", L"MasterVolume", L"150");
+    assert(almostEqual(ytm.read(ini.c_str()), 1.5f) && almostEqual(desktop.read(ini.c_str()), 0.8f));
+    write(L"YTMDesktop", L"MasterVolume", L"202");
+    assert(ytm.read(ini.c_str()) == 2.0f);
+    write(L"Spatial", L"InteriorVolume", L"2.0");
+    write(L"Spatial", L"TargetRms", L"0");
+    const auto boosted = SpatialSettings::load(ini.c_str(), AudioSource::Mode::YTMusicDesktop);
+    SpatialProcessor limiter(boosted);
+    std::array<short, 882> loud{}, limited{};
+    loud.fill(32767);
+    for (unsigned i = 0; i < 200; ++i)
+        assert(limiter.render(loud.data(), limited.data(), 441, {1, 1}, cabinMode));
+    assert(limited.back() >= static_cast<int>(0.93f * 32767) &&
+           limited.back() <= static_cast<int>(0.94f * 32767));
+    std::puts("Volume headroom PASS: 200% YTMDesktop and maximum cabin gain remain under the PCM limit.");
+    write(L"YTMDesktop", L"MasterVolume", L"150invalid");
+    assert(ytm.read(ini.c_str()) == 1.0f);
 }
 
 static void verifyWasapiEvents() {
@@ -196,8 +289,10 @@ static void verifyFolderOutput(const std::wstring& root) {
 
 int wmain(int argc, wchar_t** argv) {
     assert(argc == 2);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     verifyRenderQueue();
     verifySpatialSampleAge();
+    verifyGainParity(argv[1]);
     verifyWasapiEvents();
     verifyPlaylist(argv[1]);
     assert(checkSpatialProcessor());

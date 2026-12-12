@@ -21,6 +21,7 @@ struct AudioDiagnostics {
         unsigned underruns = 0, eventWakes = 0, timeoutWakes = 0, queueMaxFrames = 0;
         unsigned prerollFrames = 0;
         unsigned decoderWaits = 0, decoderBusy = 0;
+        unsigned heldCabin = 0, expiredSpatial = 0, mutedSpatial = 0;
         unsigned quiet = 0, queueFull = 0, oversized = 0, submitErrors = 0, captureErrors = 0;
         UINT64 droppedFrames = 0, gapFrames = 0, maxLoopUs = 0, maxProcessUs = 0, maxRouteUs = 0, maxBridgeMs = 0;
     } count;
@@ -71,6 +72,12 @@ struct AudioDiagnostics {
         havePosition = true;
     }
 
+    void spatialState(const SpatialPlayback& state) {
+        if (state.holdingCabin) ++count.heldCabin;
+        if (state.expiredAudible) ++count.expiredSpatial;
+        if (state.mute) ++count.mutedSpatial;
+    }
+
     void queued(UINT32 buffers, UINT32 frames) {
         count.queueMax = (std::max)(count.queueMax, buffers);
         count.queueMaxFrames = (std::max)(count.queueMaxFrames, frames);
@@ -106,13 +113,14 @@ struct AudioDiagnostics {
             "packets=%u submitted=%u silent=%u discontinuity=%u timestampErrors=%u positionJumps=%u repeatedPositions=%u gapFrames=%llu "
             "underruns=%u maxQueued=%u maxQueuedFrames=%u prerollFrames=%u queueFull=%u oversized=%u droppedFrames=%llu intentionalQuiet=%u "
             "submitErrors=%u captureErrors=%u eventWakes=%u timeoutWakes=%u maxLoopUs=%llu maxProcessUs=%llu maxRouteUs=%llu maxBridgeAgeMs=%llu "
-            "systemCpuPct=%.1f helperCpuPctOfOneCore=%.1f\n",
+            "heldCabinLoops=%u expiredAudibleLoops=%u mutedSpatialLoops=%u systemCpuPct=%.1f helperCpuPctOfOneCore=%.1f\n",
             clock.wHour, clock.wMinute, clock.wSecond, clock.wMilliseconds, micros(current - start) / 1000,
             logged.packets, logged.submitted, logged.silent, logged.discontinuities, logged.timestampErrors,
             logged.jumps, logged.repeatedPositions, logged.gapFrames, logged.underruns, logged.queueMax,
             logged.queueMaxFrames, logged.prerollFrames, logged.queueFull, logged.oversized, logged.droppedFrames,
             logged.quiet, logged.submitErrors, logged.captureErrors, logged.eventWakes, logged.timeoutWakes,
-            logged.maxLoopUs, logged.maxProcessUs, logged.maxRouteUs, logged.maxBridgeMs, systemPercent, helperPercent);
+            logged.maxLoopUs, logged.maxProcessUs, logged.maxRouteUs, logged.maxBridgeMs,
+            logged.heldCabin, logged.expiredSpatial, logged.mutedSpatial, systemPercent, helperPercent);
         if (logged.decoderWaits || logged.decoderBusy)
             std::printf("[folder] decoderWaits=%u decoderBusy=%u\n", logged.decoderWaits, logged.decoderBusy);
         lastReport = current;

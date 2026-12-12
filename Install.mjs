@@ -560,6 +560,7 @@ export async function configureYtmPreferences(layout, autoplay, popups, beforeCo
     verifyLayout(layout);
     const ini = path.join(layout.mods, config);
     const settings = readSourceSettings(ini);
+    assert(settings.mode === 'ytmdesktop', 'Select YTMDesktop before changing its preferences.');
     const {original, lines, eol} = settings;
     const values = {AutoPlayOnTune: autoplay ? '1' : '0', Popups: popups ? '1' : '0'};
     if (masterVolume != null) {
@@ -589,6 +590,16 @@ export async function configureYtmPreferences(layout, autoplay, popups, beforeCo
     });
 }
 
+export async function configureYtmOptions(layout, input, beforeCommit) {
+    const values = String(input ?? '').split(',');
+    assert((values.length === 2 || values.length === 3) &&
+        values.slice(0, 2).every(value => value === '0' || value === '1') &&
+        (values.length === 2 || /^\d{1,3}$/.test(values[2]) && Number(values[2]) <= 200),
+        'Invalid YTMDesktop preference values.');
+    const volume = values.length === 3 ? Number(values[2]) : null;
+    return configureYtmPreferences(layout, values[0] === '1', values[1] === '1', beforeCommit, volume);
+}
+
 async function main() {
     const args = process.argv.slice(2);
     const [action, argument = '.', gameArg] = args.filter(arg => !arg.startsWith('--loader='));
@@ -611,9 +622,12 @@ async function main() {
                 const enabled = key => values.some(line => new RegExp(`^\\s*${key}\\s*=\\s*1\\s*(?:;.*)?$`, 'i').test(line));
                 ytmAutoplay = enabled('AutoPlayOnTune');
                 ytmPopups = enabled('Popups');
-                const master = values.find(line => /^\s*MasterVolume\s*=/i.test(line))?.replace(/^[^=]*=/, '').trim();
-                const parsedMaster = Number(master);
-                if (Number.isInteger(parsedMaster) && parsedMaster >= 0 && parsedMaster <= 200) ytmMasterVolume = parsedMaster;
+                const master = values.find(line => /^\s*MasterVolume\s*=/i.test(line))
+                    ?.replace(/^[^=]*=/, '').split(';', 1)[0].trim().replace(/^(['"])(.*)\1$/, '$2');
+                if (master && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(master)) {
+                    const parsedMaster = Number(master);
+                    if (Number.isFinite(parsedMaster)) ytmMasterVolume = Math.round(Math.min(200, Math.max(0, parsedMaster)));
+                }
             } catch { sourceMode = null; }
         }
         console.log(JSON.stringify({root, mods, loader, viceHook, vise, installed: Boolean(manifest), legacyYtm: layout.legacyYtm,
@@ -654,12 +668,7 @@ async function main() {
             return;
         }
         if (action === 'ytm-options') {
-            assert(current.manifest, 'Install Spotify Radio first.');
-            const values = String(gameArg || '').split(',');
-            assert(values.length === 3 && values.slice(0,2).every(value => value === '0' || value === '1') &&
-                /^\d{1,3}$/.test(values[2]) && Number(values[2]) <= 200, 'Invalid YTMDesktop preference values.');
-            assert(current.sourceMode === 'ytmdesktop', 'Select YTMDesktop before changing its preferences.');
-            await configureYtmPreferences(current, values[0] === '1', values[1] === '1', undefined, Number(values[2]));
+            await configureYtmOptions(current, gameArg);
             console.log('YTMDesktop preferences saved.');
             return;
         }
