@@ -47,4 +47,18 @@ Audio may briefly cut out or fail to start on some combinations of game build, l
 - [Personal device behavior](docs/Personal-radio.md)
 - [Historical compatibility and validation notes](docs/Community-rc1.md)
 
+## Contributors
+
+| | Contributor | Contribution |
+| :---: | --- | --- |
+| <img src="https://avatars.githubusercontent.com/u/327019359?v=4" width="36" height="36" alt=""> | [**Alex Guale Muñoz**](https://github.com/alexguale0508) | Created Spotify Radio, maintains the project, and led the in-game validation and v2.0.0 release. |
+| <img src="https://avatars.githubusercontent.com/u/107724618?v=4" width="36" height="36" alt=""> | [**SardineCat**](https://github.com/SardineCat) | Contributed the native title and artist refresh and YTMDesktop integration. Headphone and portable radio support draws on work from the fork. |
+| <img src="https://avatars.githubusercontent.com/u/102364239?v=4" width="36" height="36" alt=""> | [**Yannam-Builds**](https://github.com/Yannam-Builds) | Contributed the VISE adapter, local playback, and the shared-resource installation approach. |
+| <img src="https://avatars.githubusercontent.com/u/272240671?v=4" width="36" height="36" alt=""> | [**Yuykkk**](https://github.com/Yuykkk) | Contributed the opt-in notification settings. |
+| <img src="https://avatars.githubusercontent.com/u/280785812?v=4" width="36" height="36" alt=""> | [**letilav0**](https://github.com/letilav0) | Develops and maintains VISE, which provides the SDK used by the VISE adapter. |
+| <img src="https://avatars.githubusercontent.com/u/267193182?v=4" width="36" height="36" alt=""> | [**Codex**](https://github.com/codex) | Contributed implementation and integration work, regression testing, and release preparation. |
+| — | **Nipeno** | Provided a technical reference for radio-wheel controls and investigations into native audio and metadata. |
+
+Keep the original author when integrating an existing commit. Use a `Co-authored-by` trailer for work authored jointly, with each co-author’s confirmed GitHub email.
+
 Developed by **Alex Guale Muñoz** and licensed under [GPL-3.0-or-later](LICENSE). See [Credits and licenses](CREDITS.md) for contributions, technical references and dependency sources. The installer contains no original game resources, runner, or third-party mod loader.
