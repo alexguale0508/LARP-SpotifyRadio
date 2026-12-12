@@ -1,122 +1,50 @@
-# Spotify Radio for LARP
+# Spotify Radio v2.0.0
 
-**v1.1.3 pre-release · Windows x64 · Alex Guale Muñoz**
+![Spotify Radio station artwork](assets/SpotifyRadio.png)
 
-Listen to Spotify desktop through the game's native radio selector. This pre-release uses the WKTT slot for Spotify Radio. Music plays in stereo inside the cabin and follows the vehicle outside, with directional audio and distance attenuation.
+Spotify Radio is a Windows mod that brings your music to the game's radio wheel. It uses the WKTT station slot and supports Spotify desktop, YouTube Music through YTMDesktop, and local files. VODKA was used for the manual validation of this release, including the installer, the native metadata refresh, and personal listening devices.
 
-## Graphical installer
+[Instalación en español / Installation in English](INSTALL.txt) · [Release notes](docs/Release-v2.0.0.md) · [Changelog](CHANGELOG.md) · [Credits and licenses](CREDITS.md)
 
-Download and extract `SpotifyRadio-v1.1.3-pre-release.zip`. Open
-`SpotifyRadioSetup-experimental.exe` from the extracted folder with LARP closed.
-The installer provides English and Spanish controls for install, update, audio setup,
-diagnostics, and uninstall. Node.js is bundled privately and requires no separate installation.
+## What’s new
 
-[Step-by-step instructions in English and Spanish](INSTALL.txt) · [Installer source](installer/)
+- **Native track information.** The current title and artist refresh in the original radio wheel while it stays open, including manual track changes and automatic track advances. The optional media card and notifications can be configured independently.
+- **Vehicle radio and personal devices.** Listen in a vehicle, through the character’s in-game headphones or AirPods, or through a supported portable radio or speaker. Headphones use stereo. A portable speaker plays from the position where you tuned it and offers power and three volume levels through the game interface.
+- **Shared spatial audio.** ViceHook and VISE use the same gain, normalization and spatial mixing path. The default exterior range is 35 m. Vehicle, headphone and portable playback share one output voice with smooth transitions.
+- **Source and audio settings.** Change sources and select a music folder through the installer. YTMDesktop has separate volume, optional autoplay and notifications. Spotify and local music share the radio master level in `SpotifyRadio.ini`.
+- **Bilingual setup and updated artwork.** The English/Spanish installer explicitly selects ViceHook or VISE and supports installation, updates, loader migration, diagnostics and uninstallation. It preserves managed preferences and verified backups. The station artwork, installer, application icons and optional media card use the new identity.
 
-The command-line instructions below describe the retained v1.1.2 package.
+## Requirements and sources
 
-## What's new in v1.1.2
+Use Windows x64, the supported game's resources, and a runner with ViceHook or VISE already installed. Spotify and YTMDesktop need WASAPI process loopback, available from Windows build 20348. The native wheel uses game-build-specific checks, and a different executable or loader version may behave differently. The installer includes its own Node.js runtime, so users do not need to install Node.js, Git or Visual Studio. Linux and Proton support is deferred. [Windows API requirements](https://learn.microsoft.com/en-us/windows/win32/api/audioclientactivationparams/ns-audioclientactivationparams-audioclient_process_loopback_params).
 
-- The installer supports `mods` and `bin/mods` when ViceHook is installed there. Pass the LARP root to each command.
-- The metadata helper recognizes both layouts while validating `larp.exe` and the shared memory signature.
-- Audio setup and uninstall can run without ViceHook. Audio setup names any running LARP or helper process that must be closed before retrying.
+| Source | Requirements |
+| --- | --- |
+| **Spotify desktop** (default) | Play on **This computer**. Assign only Spotify to a separate playback output that is physically inaudible. Keep the game on its normal output. Use **Set up audio** and **Confirm and test** with the runner closed. |
+| **YTMDesktop** | Install and open the supported desktop app. Assign its playback manually to an alternate, inaudible output and leave the app unmuted. Its desktop integration and controls depend on the available media session. Browser tabs are unsupported. |
+| **Local music** | Select a folder and optionally enable shuffle and subfolders. MP3, FLAC, WAV, M4A, AAC and WMA are supported when Windows Media Foundation can decode the file. No Internet, Spotify or alternate audio output is required. |
 
-## What's new in v1.1.1
+## Install, update or remove
 
-- Station labels verified in Spanish, English, Italian and French.
-- Spotify audio improvements for dropouts and clicks, with positive external test results.
-- Updated plugin load order for ViceHook and Windows error 126.
-- Improved GSMTC session selection and a periodic fallback for Spotify metadata.
+1. Close the runner and Spotify Radio helpers, then open `SpotifyRadioSetup.exe`.
+2. Select the runner folder and, if requested, the game folder. Choose ViceHook or VISE. Automatic detection is available when exactly one compatible loader is found.
+3. Choose **Install** or **Update** and configure the music source. To switch loaders later, select the other loader and choose **Change loader**. The installer deploys one adapter.
+4. Start the runner and select **Spotify Radio**. To remove the mod later, close the runner and use **Uninstall**. The installer restores verified original resources when the last registered runner stops using them.
 
-## Features
+See the [bilingual installation guide](INSTALL.txt) for routing, updates and restoration.
 
-- Custom station logo and a Spotify Radio label across game languages.
-- Track title and artist in the native selector via Windows GSMTC.
-- Real-time WASAPI capture of Spotify desktop and spatial playback through XAudio2. No Spotify API key required.
-- Automatic pause and resume with the map and pause menu. Tracks paused manually stay paused.
-- Playback follows the vehicle's radio state. Changing stations or turning the receiver off silences the mod's audio.
-- Adjustable master, cabin and exterior levels in `mods/SpotifyRadio.ini`.
+## Experimental controls and troubleshooting
 
-## Requirements
+With Spotify Radio selected and the radio wheel open, use **J** or **Square / Xbox X** for the previous track and **L** or **Circle / Xbox B** for the next track. Play/pause defaults to **Ctrl+Alt+K**. Bindings can be changed or disabled in `[Controls]` in `SpotifyRadio.ini`. The controls can respond late or miss an input, and desktop transport depends on the selected app’s media session.
 
-- Windows x64 with support for WASAPI process loopback.
-- A working LARP installation with ViceHook and the Xbox Series 1.0.2.1 game build. The installer checks the original game resources before applying its changes. Tested with LarpCity 1.2.4 and ViceHook 0.3.2.
-- Node.js on Windows for the installer, plus the Spotify desktop app playing locally on **This computer**.
-- A separate playback endpoint whose direct Spotify audio is physically inaudible. The game and the mod's spatial output use your usual Windows speakers or headphones.
+Audio may briefly cut out or fail to start on some combinations of game build, loader, source and device. If Spotify or YTMDesktop is silent, check its alternate output with the runner closed. When reporting a reproducible issue, give the game build, loader and version, source, and steps. The installer’s **Diagnostics** export is preferable to publishing full personal logs. [Report an issue](https://github.com/alexguale0508/LARP-SpotifyRadio/issues).
 
-The release provides the mod binaries, configuration, installer and uninstaller, patch tools, custom artwork and the English/Spanish `README.txt`. Obtain LARP, ViceHook, Node.js, Spotify and the game separately.
+## Source and documentation
 
-## Install
+- [Installer build and verification](installer/README.md)
+- [Native metadata and YTMDesktop integration](docs/PR5-sardinecat-integration.md)
+- [Audio pipeline and loader parity](docs/Audio-ViceHook-VISE.md)
+- [Personal device behavior](docs/Personal-radio.md)
+- [Historical compatibility and validation notes](docs/Community-rc1.md)
 
-1. Download `SpotifyRadio-v1.1.2-pre-release.zip` and extract it into a new folder.
-2. Close LARP and open PowerShell in the extracted folder. Install the mod using the path to your LARP folder.
-
-   ```powershell
-   node .\Install.mjs install "YOUR_LARP_FOLDER"
-   ```
-
-   If LARP's `game-dir.txt` is missing or points to the wrong location, add the game folder as the last argument.
-3. Start a track in Spotify desktop. In **Settings → System → Sound → Volume mixer**, assign **Spotify only** to a separate output you have verified is inaudible. Keep Windows and LARP on your main output.
-4. With LARP closed and Spotify playing, confirm the assigned endpoint.
-
-   ```powershell
-   node .\Install.mjs audio "YOUR_LARP_FOLDER"
-   ```
-
-5. Launch LARP, enter a vehicle with an active receiver and select **Spotify Radio**. Keep Spotify running in the background.
-
-See [README.txt](README.txt) for the automatic routing option, troubleshooting and the Spanish instructions.
-
-## Update from v1.1.0 or v1.1.1
-
-Close LARP and run the following from the extracted package:
-
-```powershell
-node .\Install.mjs update "YOUR_LARP_FOLDER"
-```
-
-The updater verifies the old Spotify Radio binaries and replaces the managed plugin with `zSpotifyRadioTrial.dll`. Keep it in the same `mods` or `bin/mods` folder as `ViceHook.dll` so LARP loads ViceHook first. The update preserves your INI and installed game resources.
-
-## Uninstall
-
-Close LARP with Spotify still running and wait for the helpers to exit. In PowerShell, from the extracted release folder, run:
-
-```powershell
-node .\Install.mjs uninstall "YOUR_LARP_FOLDER"
-```
-
-The uninstaller verifies and restores the two game resources. If you changed Spotify's output manually in Windows, return only that app to its previous output.
-
-## Known limitations
-
-- Testing covered Spanish, English, Italian and French, with external audio testing including Microsoft Store Spotify and SteelSeries Sonar. Other hardware and audio configurations still need broader validation.
-- The station uses the WKTT slot.
-- The DLL load-order change addresses Windows error 126. External confirmation of the fix is pending.
-- If the title or artist stays stale after a track change, switch to another station and return to Spotify Radio. Automatic metadata refresh will be improved in a future version.
-- If the helper cannot verify a safe Spotify route, it leaves spatial playback disabled. Automatic routing, device changes and recovery still need wider testing.
-- VB-CABLE may provide an alternate endpoint. Compatibility remains unverified and the mod does not install it.
-
-## Build from source
-
-Run `build.cmd` with the Visual Studio desktop C++ tools and a Windows SDK that includes Union Metadata. The script uses the Windows .NET Framework C# compiler for the GSMTC helper and builds the mod files in `build/mods`.
-
-## Instalación y actualización en español
-
-Descarga el ZIP v1.1.2, extráelo y abre PowerShell en la carpeta extraída. Usa la carpeta raíz de LARP, aunque ViceHook esté en `bin/mods`. Cierra LARP y espera a que terminen sus auxiliares.
-
-```powershell
-node .\Install.mjs install "CARPETA_DE_LARP"
-node .\Install.mjs update "CARPETA_DE_LARP"
-node .\Install.mjs audio "CARPETA_DE_LARP"
-node .\Install.mjs uninstall "CARPETA_DE_LARP"
-```
-
-Usa `install` para una instalación nueva o `update` si ya tienes v1.1.1. Para `audio`, deja Spotify reproduciendo en una salida alternativa silenciosa y LARP cerrado. Usa `uninstall` para retirar el mod y restaurar los recursos originales. El archivo [README.txt](README.txt) incluye los pasos completos y la solución de problemas.
-
-## Credits and license
-
-Special thanks to **Procyron** for reporting the layout and setup problems and verifying the fixes in-game, including audio. Thanks to **Lana** for external testing and technical findings.
-
-LarpCity provides the runtime and mod loader. ViceHook provides game integration. Windows provides WASAPI, XAudio2 and GSMTC. SixNG and Xbox-Radio-Modding were references for the texture format. EarTrumpet's research documents the per-application routing interfaces.
-
-Spotify Radio is licensed under [GPL-3.0-or-later](LICENSE). The release archive contains no original game resources.
+Developed by **Alex Guale Muñoz** and licensed under [GPL-3.0-or-later](LICENSE). See [Credits and licenses](CREDITS.md) for contributions, technical references and dependency sources. The installer contains no original game resources, runner, or third-party mod loader.

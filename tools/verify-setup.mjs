@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { configureMusicFolder, configureSource, configureYtmPreferences, configureYtmOptions, installationLayout, runSetup } from '../Install.mjs';
 import { digest, SetupTransaction, withLock } from './setup-transaction.mjs';
@@ -78,6 +79,60 @@ async function test(fixture) {
     await runSetup('uninstall', installationLayout(fixture.vise), fixture.game, options);
     for (const [name, sha] of options.resourceList)
         assert.equal(await digest(path.join(fixture.game, name)), sha);
+}
+
+async function artworkUpgrade(fixture) {
+    const options = await settings(fixture);
+    const first = () => installationLayout(fixture.vice);
+    const second = () => installationLayout(fixture.vise);
+    const name = resourceNames[1];
+    const texture = path.join(fixture.game, name);
+    const original = texture + '.spotify-radio-original';
+    const gameManifest = path.join(fixture.game, 'SpotifyRadio-game.json');
+    await runSetup('install', first(), fixture.game, options);
+    await runSetup('install', second(), fixture.game, options);
+    const old = await digest(texture);
+    const newBytes = Buffer.from('new branded texture');
+    const next = createHash('sha256').update(newBytes).digest('hex');
+    const upgraded = {...options, artwork: {previous: old, current: next}};
+    const patchResource = (item, stage) => {
+        assert.equal(item.file, original);
+        assert.equal(item.name, name);
+        fs.writeFileSync(stage, newBytes, {flag: 'wx'});
+    };
+    const before = await digest(original);
+    const unrelated = await digest(path.join(fixture.game, resourceNames[0]));
+    const ini = path.join(first().mods, 'SpotifyRadio.ini');
+    fs.appendFileSync(ini, '\n[PersonalRadio]\nEnabled=0\n');
+    const iniHash = await digest(ini);
+    const oldBytes = fs.readFileSync(texture);
+    const originalBytes = fs.readFileSync(original);
+    fs.appendFileSync(texture, ' foreign edit');
+    await assert.rejects(runSetup('update', first(), fixture.game, {...upgraded, patchResource}), /Game resource was changed/);
+    fs.writeFileSync(texture, oldBytes);
+    fs.unlinkSync(original);
+    assert.match(await runSetup('update', first(), fixture.game, {...upgraded, patchResource}),
+        /original backup could not be verified/);
+    assert.equal(await digest(texture), old);
+    fs.writeFileSync(original, originalBytes);
+    await assert.rejects(runSetup('update', first(), fixture.game, {...upgraded, patchResource(item, stage) {
+        fs.writeFileSync(stage, 'incorrect artwork', {flag: 'wx'});
+    }}), /new station artwork archive failed verification/);
+    assert.equal(await digest(texture), old);
+    assert.equal(JSON.parse(fs.readFileSync(gameManifest, 'utf8')).patched[name], old);
+    assert.match(await runSetup('update', first(), fixture.game, {...upgraded, patchResource}), /Updated the station artwork/);
+    assert.equal(await digest(texture), next);
+    assert.equal(await digest(original), before);
+    assert.equal(await digest(ini), iniHash);
+    assert.equal(await digest(path.join(fixture.game, resourceNames[0])), unrelated);
+    assert.equal(first().manifest.patched[name], next);
+    assert.equal(second().manifest.patched[name], old);
+    await runSetup('update', second(), fixture.game, {...upgraded, patchResource() { throw new Error('Already upgraded'); }});
+    assert.equal(second().manifest.patched[name], next);
+    await runSetup('uninstall', second(), fixture.game, upgraded);
+    assert.equal(await digest(texture), next);
+    await runSetup('uninstall', first(), fixture.game, upgraded);
+    for (const [filename, sha] of options.resourceList) assert.equal(await digest(path.join(fixture.game, filename)), sha);
 }
 
 function addVise(runner) {
@@ -271,6 +326,7 @@ else {
         assert.equal(fs.readFileSync(legacyBinary, 'utf8'), 'standalone YTMDesktop fixture');
         assert(!fs.existsSync(path.join(legacy.vice, 'mods', 'zSpotifyRadioTrial.dll')));
         await test(await create(path.join(root, 'lifecycle')));
+        await artworkUpgrade(await create(path.join(root, 'artwork-upgrade')));
         await selectionAndMigration(await create(path.join(root, 'loader-selection')));
         await missingOwnership(await create(path.join(root, 'missing-shared-manifest')), true);
         await missingOwnership(await create(path.join(root, 'missing-shared-owner')), false);

@@ -41,6 +41,7 @@ internal sealed class MediaCard : Form {
     readonly Font bodyFont=new Font("Segoe UI",10,GraphicsUnit.Pixel);
     readonly Font smallFont=new Font("Segoe UI",9,GraphicsUnit.Pixel);
     readonly StringFormat clipped=new StringFormat {Trimming=StringTrimming.EllipsisCharacter,FormatFlags=StringFormatFlags.NoWrap};
+    readonly Bitmap stationArtwork=Brand.LoadArtwork();
     CardState state;
     Image cover;
     byte[] coverBytes;
@@ -58,8 +59,8 @@ internal sealed class MediaCard : Form {
         TopMost=true;
         DoubleBuffered=true;
         StartPosition=FormStartPosition.Manual;
-        BackColor=Color.FromArgb(19,21,21);
-        ForeColor=Color.White;
+        BackColor=Brand.Background;
+        ForeColor=Brand.Text;
         Opacity=settings.Opacity/100.0;
         timer=new System.Windows.Forms.Timer {Interval=125};
         timer.Tick+=(sender,args)=>UpdateCard();
@@ -179,12 +180,15 @@ internal sealed class MediaCard : Form {
         base.OnPaint(e);
         if(state==null)return;
         e.Graphics.ScaleTransform(ClientSize.Width/290f,ClientSize.Height/100f);
-        using(var panel=new SolidBrush(Color.FromArgb(41,44,44)))
-        using(var accent=new SolidBrush(Color.FromArgb(30,215,96)))
-        using(var dim=new SolidBrush(Color.FromArgb(180,190,186))) {
-            e.Graphics.FillRectangle(accent,0,0,290,2);
+        using(var panel=new SolidBrush(Brand.Surface))
+        using(var rule=new System.Drawing.Drawing2D.LinearGradientBrush(
+            new Rectangle(0,0,290,2),Brand.Pink,Brand.Violet,0f))
+        using(var accent=new SolidBrush(Brand.Turquoise))
+        using(var dim=new SolidBrush(Brand.Muted)) {
+            e.Graphics.FillRectangle(rule,0,0,290,2);
             e.Graphics.FillRectangle(panel,12,13,67,67);
             if(cover!=null)e.Graphics.DrawImage(cover,12,13,67,67);
+            else if(stationArtwork!=null)e.Graphics.DrawImage(stationArtwork,12,13,67,67);
             else e.Graphics.DrawString("Spotify Radio",smallFont,dim,new RectangleF(16,40,60,20),clipped);
             e.Graphics.DrawString(state.Title,titleFont,Brushes.White,new RectangleF(90,15,190,21),clipped);
             e.Graphics.DrawString(state.Artist,bodyFont,dim,new RectangleF(90,36,190,18),clipped);
@@ -210,6 +214,7 @@ internal sealed class MediaCard : Form {
             timer.Dispose();
             titleFont.Dispose(); bodyFont.Dispose(); smallFont.Dispose(); clipped.Dispose();
             if(cover!=null)cover.Dispose();
+            if(stationArtwork!=null)stationArtwork.Dispose();
             if(localView!=null)localView.Dispose();
             if(localMap!=null)localMap.Dispose();
         }

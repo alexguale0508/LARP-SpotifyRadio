@@ -1,0 +1,26 @@
+# Credits and licenses
+
+## Spotify Radio
+
+- **Alex Guale Muñoz** created Spotify Radio, maintains the project and led the v2.0.0 integration.
+- **SardineCat** provided the layout-pass and `Text`/`RawText` metadata reference and YTMDesktop integration in [PR #5](https://github.com/alexguale0508/LARP-SpotifyRadio/pull/5). The personal-device behavior draws on the [alpha.18 source](https://github.com/SardineCat/LARP-SpotifyRadio/tree/c94d4b6fcbe603bfa12edc2f04ced49cbbb7c095/ytmdesktop). The original standalone installer, branding and binaries are separate.
+- **Yannam-Builds** (Git author **DeccanHYD**) contributed the VISE adapter, folder playback and bridge, shared-resource ownership approach, and work on media and controls used as a basis or reference. [PR #3](https://github.com/alexguale0508/LARP-SpotifyRadio/pull/3) · [ViceWave](https://github.com/Yannam-Builds/ViceWave).
+- **Yuykkk** contributed the opt-in notification behavior. [Original commit](https://github.com/Yuykkk/LARP-SpotifyRadio/commit/863adb9404a419c78c5242b40d9d8a31de3ea66a).
+- **Nipeno** provided a technical reference for radio-wheel controls and native audio and metadata investigation. The mod stays separate and its binary is absent from the installer.
+- **Procyron** reported layout and setup problems and verified fixes in-game, including audio. **Lana** contributed external testing and technical findings.
+
+## Technical references
+
+- **gcardoso93** contributed native title and artist support and fixes to GTA6 Custom Radio. **kunaiss** authored the PC/VISE port used for comparison. **mastersword64** created GTA6-FM, the original radio-wheel and music-player design credited by that project. These projects served as technical references. [GTA6 Custom Radio v1.6.0](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/tree/v1.6.0) · [GTA6-FM](https://github.com/mastersword64/GTA6-FM).
+- **letilav0** maintains VISE. Thanks also to the ViceHook and LarpCity teams and to **skuza-oss** for VODKA. [VISE](https://github.com/letilav0/VISE) · [LarpCity](https://github.com/larpcity/larp) · [VODKA](https://github.com/skuza-oss/vodka).
+- **SixNG** and **Xbox-Radio-Modding** provided texture-format references. **EarTrumpet** provided research on Windows per-application audio routing. Microsoft supplies the Windows APIs used by the mod, including WASAPI, XAudio2, Media Foundation and GSMTC.
+
+## Notices in the installer
+
+| Component | License and source |
+| --- | --- |
+| Spotify Radio | [GPL-3.0-or-later](LICENSE). This repository contains the corresponding source and build scripts. Distribute the installer with access to the exact source revision used to build it. |
+| VISE SDK interface | MIT, copyright © 2026 letilav0. [Included notice](src/vise-sdk/LICENSE) · [Upstream revision](https://github.com/letilav0/VISE/tree/5c929eb13f1a5c3e1f6fb5b7ed00930ab701686e). |
+| Node.js 26.14.0 private runtime | Copyright Node.js contributors. Its MIT terms and third-party notices ship in full. [Included license](installer/third-party/NODE-LICENSE.txt) · [Node.js source at v26.14.0](https://github.com/nodejs/node/tree/v26.14.0) · [Pinned runtime identity](installer/third-party/Node-runtime.txt). |
+
+The installer’s **Licenses** link displays the distributed notices. ViceHook, the VISE loader, VODKA, Spotify and YTMDesktop are obtained separately.

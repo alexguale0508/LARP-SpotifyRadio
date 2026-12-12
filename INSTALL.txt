@@ -1,4 +1,4 @@
-SPOTIFY RADIO 2.0 COMMUNITY EDITION — RC.1
+SPOTIFY RADIO v2.0.0
 
 ESPAÑOL
 
@@ -18,13 +18,15 @@ Instalación limpia
    - Música local: selecciona una carpeta. Spotify e Internet no son necesarios.
    - YTMDesktop: usa la aplicación de escritorio, no una pestaña del navegador.
      Déjala sin silenciar y sigue las instrucciones de salida del instalador.
-     Esta fuente es experimental y no se declara validada en el juego.
+     La captura y los controles dependen de la sesión y ruta de audio de la
+     aplicación de escritorio. No se garantiza cada versión de YTMDesktop.
 6. Inicia el runner con el loader seleccionado. Para cambiar el loader o la
    fuente, cierra el runner y vuelve al instalador. No hace falta desinstalar
    primero para cambiar entre ViceHook y VISE.
 
 Controles: con Spotify Radio sintonizada y la rueda abierta, J/Cuadrado-X va a
-la pista anterior; L/Círculo-B va a la siguiente. Se configuran en [Controls].
+la pista anterior; L/Círculo-B va a la siguiente. Ctrl+Alt+K alterna reproducir y
+pausar. Son experimentales y se pueden configurar o desactivar desde [Controls].
 
 Desinstalar
 1. Cierra el runner y espera a que finalicen los auxiliares.
@@ -55,14 +57,15 @@ Clean installation
      that cannot be heard physically. Keep Spotify open.
    - Local music: select a folder. Spotify and Internet are not required.
    - YTMDesktop: use the desktop application, not a browser tab. Keep it
-     unmuted and follow the installer's output instructions. This source is
-     experimental and is not claimed as game-validated.
+     unmuted and follow the installer's output instructions. Capture and
+     controls depend on the desktop app's session and audio route.
 6. Start the runner with the selected loader. Close the runner before changing
    loaders or sources. You do not need to uninstall to switch between loaders.
 
 Controls: with Spotify Radio selected and the radio wheel open, J/Square-X goes
-to the previous track; L/Circle-B goes to the next track. Edit [Controls] to
-change the bindings.
+to the previous track; L/Circle-B goes to the next track. Ctrl+Alt+K toggles
+play and pause. The controls are experimental. Edit [Controls] to change or
+disable them.
 
 Uninstall
 1. Close the runner and wait for the helpers to exit.

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
@@ -18,7 +19,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Spotify Radio Installer")]
 [assembly: AssemblyTitle("Spotify Radio Installer")]
 [assembly: AssemblyVersion("2.0.0.0")]
-[assembly: AssemblyInformationalVersion("2.0.0-rc.1")]
+[assembly: AssemblyInformationalVersion(Brand.Version)]
 
 sealed class Engine : IDisposable
 {
@@ -188,17 +189,38 @@ sealed class InstallerButton : Button
     }
 }
 
+sealed class BrandRule : Control
+{
+    internal BrandRule()
+    {
+        Dock = DockStyle.Fill;
+        Margin = Padding.Empty;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        if (ClientSize.Width == 0 || ClientSize.Height == 0) return;
+        using (var brush = new LinearGradientBrush(ClientRectangle, Brand.Pink, Brand.Turquoise, 0f)) {
+            brush.InterpolationColors = new ColorBlend {
+                Colors = new[]{Brand.Pink, Brand.Violet, Brand.Turquoise},
+                Positions = new[]{0f, 0.52f, 1f}
+            };
+            e.Graphics.FillRectangle(brush, ClientRectangle);
+        }
+    }
+}
+
 sealed class Setup : Form
 {
-    static readonly Color Background = Color.FromArgb(18, 18, 18);
-    internal static readonly Color Card = Color.FromArgb(29, 29, 29);
-    internal static readonly Color Border = Color.FromArgb(58, 58, 58);
-    static readonly Color Foreground = Color.FromArgb(246, 246, 246);
+    static readonly Color Background = Brand.Background;
+    internal static readonly Color Card = Brand.Surface;
+    internal static readonly Color Border = Brand.Border;
+    static readonly Color Foreground = Brand.Text;
     internal static readonly Color DisabledText = Color.FromArgb(0x85, 0x85, 0x85);
-    internal static readonly Color Muted = Color.FromArgb(178, 178, 178);
-    static readonly Color Green = Color.FromArgb(30, 215, 96);
+    internal static readonly Color Muted = Brand.Muted;
     static readonly Color Warning = Color.FromArgb(255, 189, 133);
     readonly Engine engine = new Engine();
+    readonly Bitmap stationArtwork = Brand.LoadArtwork();
     readonly ComboBox language = new ComboBox();
     readonly ComboBox source = new ComboBox();
     readonly CheckBox ytmAutoplay = new CheckBox(), ytmPopups = new CheckBox();
@@ -227,7 +249,8 @@ sealed class Setup : Form
 
     public Setup()
     {
-        Text = "Spotify Radio Setup";
+        Text = "Spotify Radio v" + Brand.Version;
+        Icon = System.Drawing.Icon.ExtractAssociatedIcon(typeof(Setup).Assembly.Location);
         StartPosition = FormStartPosition.CenterScreen;
         SuspendLayout();
         AutoScaleMode = AutoScaleMode.None;
@@ -267,6 +290,12 @@ sealed class Setup : Form
         ResumeLayout(true);
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && stationArtwork != null) stationArtwork.Dispose();
+        base.Dispose(disposing);
+    }
+
     int Pixels(int value) { return (int)Math.Round(value * pixelScale); }
 
     Padding Spacing(int left, int top, int right, int bottom)
@@ -291,8 +320,10 @@ sealed class Setup : Form
         button.Height = Pixels(36);
         button.Margin = Spacing(0, 5, 8, 4);
         button.FlatStyle = FlatStyle.Flat;
-        button.FlatAppearance.BorderColor = primary ? Green : Border;
-        button.BackColor = primary ? Green : Card;
+        button.FlatAppearance.BorderColor = primary ? Brand.Pink : Border;
+        button.FlatAppearance.MouseOverBackColor = primary ? Brand.Violet : Brand.VioletSurface;
+        button.FlatAppearance.MouseDownBackColor = primary ? Brand.Turquoise : Border;
+        button.BackColor = primary ? Brand.Pink : Card;
         button.ForeColor = primary ? Background : Foreground;
         button.UseVisualStyleBackColor = false;
         button.Cursor = Cursors.Hand;
@@ -331,21 +362,34 @@ sealed class Setup : Form
         var body = Table(1);
         body.Padding = Spacing(30, 22, 30, 20);
         Controls.Add(body);
-        var header = Table(2);
+        var header = Table(3);
+        header.RowCount = 1;
+        header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Pixels(82)));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Pixels(132)));
-        var title = Caption(new Label(), "Spotify Radio", 30, Foreground);
-        title.Font = new Font("Segoe UI Semibold", 30);
-        header.Controls.Add(title, 0, 0);
+        var artwork = new PictureBox {
+            Image = stationArtwork, SizeMode = PictureBoxSizeMode.Zoom, Dock = DockStyle.Fill,
+            Margin = Spacing(0, 0, 14, 6), TabStop = false, AccessibleName = "Spotify Radio"
+        };
+        header.Controls.Add(artwork, 0, 0);
+        var heading = Table(1);
+        heading.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        var title = Caption(new Label(), "Spotify Radio", 27, Foreground);
+        title.Font = new Font("Segoe UI Semibold", 27);
+        title.Margin = subtitle.Margin = Padding.Empty;
+        Add(heading, title, 44);
+        Add(heading, Caption(subtitle, "", 10, Brand.Violet), 20);
+        header.Controls.Add(heading, 1, 0);
         language.DropDownStyle = ComboBoxStyle.DropDownList;
         language.Items.AddRange(new object[]{"English", "Español"});
         language.Dock = DockStyle.Top;
         language.Margin = Spacing(0, 12, 0, 0);
         StyleChoice(language);
         language.SelectedIndexChanged += (sender, e) => { spanish = language.SelectedIndex == 1; Translate(); };
-        header.Controls.Add(language, 1, 0);
-        Add(body, header, 54);
-        Add(body, Caption(subtitle, "", 10, Green), 27);
+        header.Controls.Add(language, 2, 0);
+        Add(body, header, 72);
+        Add(body, new BrandRule(), 3);
         Add(body, Caption(rootLabel, "", 11, Foreground), 27);
         foreach (var button in new[]{browse, browseGame, detect, update, uninstall, mixer, confirm, verify, setupAudio, diagnose}) Style(button, false);
         Style(install, true);
@@ -389,7 +433,7 @@ sealed class Setup : Form
         audioHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         audioHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         audioHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        audioHeader.Controls.Add(Caption(audioTitle, "", 12, Foreground), 0, 0);
+        audioHeader.Controls.Add(Caption(audioTitle, "", 12, Brand.Violet), 0, 0);
         source.DropDownStyle = ComboBoxStyle.DropDownList;
         source.Width = Pixels(162);
         source.Anchor = AnchorStyles.Right;
@@ -398,7 +442,9 @@ sealed class Setup : Form
         audioHeader.Controls.Add(source, 1, 0);
         musicFolder.AutoSize = true;
         musicFolder.Anchor = AnchorStyles.Right;
-        musicFolder.LinkColor = Green;
+        musicFolder.LinkColor = Brand.Turquoise;
+        musicFolder.ActiveLinkColor = Brand.Pink;
+        musicFolder.VisitedLinkColor = Brand.Turquoise;
         musicFolder.DisabledLinkColor = DisabledText;
         audioHeader.Controls.Add(musicFolder, 2, 0);
         Add(audio, audioHeader, 32);
@@ -411,14 +457,15 @@ sealed class Setup : Form
         ytmVolume.SmallChange = 5; ytmVolume.LargeChange = 10; ytmVolume.Width = Pixels(230);
         ytmVolume.Margin = Spacing(5, 0, 5, 0); ytmVolume.BackColor = Card;
         ytmVolumeTitle.AutoSize = ytmVolumeValue.AutoSize = true;
-        ytmVolumeTitle.ForeColor = ytmVolumeValue.ForeColor = Foreground;
+        ytmVolumeTitle.ForeColor = Foreground;
+        ytmVolumeValue.ForeColor = Brand.Turquoise;
         var volumeRow = Row(ytmVolumeTitle, ytmVolume, ytmVolumeValue);
         volumeRow.Padding = Spacing(0, 0, 0, 0);
         Add(audio, volumeRow, 34);
         Add(audio, Row(setupAudio, mixer, confirm, verify, diagnose), 46);
         Add(body, audio, 225);
 
-        Add(body, Caption(status, "", 10, Green), 38);
+        Add(body, Caption(status, "", 10, Brand.Turquoise), 38);
         progress.Dock = DockStyle.Fill;
         progress.Visible = false;
         progress.Margin = Spacing(0, 3, 0, 4);
@@ -433,7 +480,7 @@ sealed class Setup : Form
         legal.Margin = Spacing(0, 6, 0, 0);
         legal.Dock = DockStyle.Fill;
         legal.LinkColor = Muted;
-        legal.ActiveLinkColor = Green;
+        legal.ActiveLinkColor = Brand.Pink;
         legal.LinkClicked += (sender, e) => ShowLicenses();
         Add(body, legal, 29);
 
@@ -472,7 +519,7 @@ sealed class Setup : Form
         choice.DrawMode = DrawMode.OwnerDrawFixed;
         choice.DrawItem += (sender, e) => {
             bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
-            using (var brush = new SolidBrush(selected && choice.Enabled ? Border : Card)) e.Graphics.FillRectangle(brush, e.Bounds);
+            using (var brush = new SolidBrush(selected && choice.Enabled ? Brand.VioletSurface : Card)) e.Graphics.FillRectangle(brush, e.Bounds);
             if (e.Index >= 0) TextRenderer.DrawText(e.Graphics, choice.Items[e.Index].ToString(), choice.Font,
                 e.Bounds, choice.Enabled ? Foreground : DisabledText, TextFormatFlags.Left | TextFormatFlags.VerticalCenter);
             e.DrawFocusRectangle();
@@ -481,7 +528,7 @@ sealed class Setup : Form
 
     void Translate()
     {
-        subtitle.Text = T("Installer  ·  v2.0.0-rc.1", "Instalador  ·  v2.0.0-rc.1");
+        subtitle.Text = T("Installer  ·  v", "Instalador  ·  v") + Brand.Version;
         rootLabel.Text = T("Runner folder", "Carpeta del runner");
         root.AccessibleName = rootLabel.Text;
         gameLabel.Text = T("Game folder  ·  optional if the runner already knows it", "Carpeta del juego  ·  opcional si el runner ya la conoce");
@@ -529,7 +576,7 @@ sealed class Setup : Form
         option.AccessibleName = value;
         caption.Text = value;
         caption.ForeColor = !option.Enabled ? DisabledText :
-            option.Checked ? Color.FromArgb(0x1d, 0xb9, 0x54) : Foreground;
+            option.Checked ? Brand.Turquoise : Foreground;
     }
 
     void ResetLoader() { loaderAuto.Checked = true; }
@@ -604,9 +651,11 @@ sealed class Setup : Form
         diagnose.Enabled = ready;
         UpdateSource();
         foreach (var button in new[]{install, update}) {
-            button.BackColor = button.Enabled ? Green : Card;
+            button.BackColor = button.Enabled ? Brand.Pink : Card;
             button.ForeColor = button.Enabled ? Background : DisabledText;
-            button.FlatAppearance.BorderColor = button.Enabled ? Green : Border;
+            button.FlatAppearance.BorderColor = button.Enabled ? Brand.Pink : Border;
+            button.FlatAppearance.MouseOverBackColor = Brand.Violet;
+            button.FlatAppearance.MouseDownBackColor = Brand.Turquoise;
         }
         if (layout == null) {
             state.Text = T("Select the runner folder or its bin folder.",
@@ -615,7 +664,7 @@ sealed class Setup : Form
             loaderDetails.Text = loaderNotice.Text = "";
             return;
         }
-        state.ForeColor = layout.viceHook || layout.vise ? Green : Warning;
+        state.ForeColor = layout.viceHook || layout.vise ? Brand.Turquoise : Warning;
         state.Text = layout.installed ? T("Spotify Radio installed with ", "Spotify Radio instalado con ") + LoaderLabel(layout.loader)
             : T("Spotify Radio is not installed", "Spotify Radio sin instalar");
         loaderDetails.Text = LoaderSummary("vicehook") + Environment.NewLine + LoaderSummary("vise");
@@ -864,7 +913,7 @@ sealed class Setup : Form
     void Begin(string message)
     {
         busy = true;
-        status.ForeColor = Green;
+        status.ForeColor = Brand.Turquoise;
         status.Text = message;
         details.Clear();
         progress.Style = ProgressBarStyle.Marquee;
@@ -943,6 +992,11 @@ sealed class Setup : Form
             const string iniBackupPrefix = "Destination INI backup: ";
             bool backedUpIni = result.Contains(iniBackupPrefix);
             details.Text = result.Replace(iniBackupPrefix, T(iniBackupPrefix, "Respaldo del INI de destino: "));
+            if (spanish) details.Text = details.Text
+                .Replace("Updated the station artwork and preserved the original backup.",
+                         "Se actualizó el logo de la estación y se conservó el respaldo original.")
+                .Replace("The previous station artwork was kept because the original backup could not be verified.",
+                         "Se conservó el logo anterior porque no se pudo verificar el respaldo original.");
             await LoadLayout(false);
             switch (action) {
                 case "install": status.Text = T("Installed. Configure Spotify audio or choose a music folder.",
@@ -963,7 +1017,7 @@ sealed class Setup : Form
                             : T("Did you hear your Spotify song through your usual speakers or headphones?", "¿Oíste tu canción de Spotify por tus altavoces o auriculares habituales?"),
                         verify.Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
                     if (lastPreview != null) lastPreview["heard"] = heard;
-                    status.ForeColor = heard ? Green : Warning;
+                    status.ForeColor = heard ? Brand.Turquoise : Warning;
                     status.Text = heard ? T("Audio test passed. You can open the runner.", "Prueba de audio superada. Ya puedes abrir el runner.")
                                         : T("Check headphone or speaker volume and repeat the test.", "Revisa el volumen de tus auriculares o altavoces y repite la prueba.");
                     break;
@@ -1043,7 +1097,7 @@ sealed class Setup : Form
             details.Lines = summary.ToArray();
             var checks = AudioResults(result);
             int code = checks.Count == 0 ? 21 : Int32.Parse(checks[checks.Count-1].Groups[1].Value, CultureInfo.InvariantCulture);
-            status.ForeColor = code == 0 ? Green : Warning;
+            status.ForeColor = code == 0 ? Brand.Turquoise : Warning;
             status.Text = AudioAdvice(code);
         } catch (Exception error) { ShowError(error); }
         finally { End(); }

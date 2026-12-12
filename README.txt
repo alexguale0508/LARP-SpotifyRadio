@@ -1,84 +1,71 @@
-SPOTIFY RADIO 2.0 COMMUNITY EDITION — RC.1
+SPOTIFY RADIO v2.0.0
 Alex Guale Muñoz
 
 ESPAÑOL
 
-Spotify Radio reproduce Spotify de escritorio o música local en el sistema de
-audio espacial existente. Mantiene la atenuación exterior de 35 metros. La
-fuente Spotify sigue siendo la predeterminada; la fuente se puede cambiar desde
-el instalador con el runner cerrado.
+Spotify Radio utiliza la estación WKTT para reproducir Spotify de escritorio,
+YouTube Music mediante YTMDesktop y música local. El título y el artista se
+actualizan con la rueda abierta. La radio de vehículos conserva el audio
+espacial exterior de hasta 35 metros por defecto. Los auriculares del
+personaje reproducen en estéreo y los parlantes compatibles emiten desde el
+punto de sintonía.
 
-El paquete incluye un instalador gráfico bilingüe autónomo. No requiere Node.js,
-Visual Studio, Git ni herramientas de desarrollo en el equipo del usuario.
-Requiere Windows x64, los recursos originales de la versión de juego admitida,
-y un runner con ViceHook o VISE ya instalado. El instalador no instala loaders.
-Si los dos están disponibles, elige explícitamente el que vas a usar.
+SpotifyRadioSetup.exe incluye su propio runtime. Requiere Windows x64, un
+runner con ViceHook o VISE y los recursos originales del juego admitido. Cierra
+el runner para instalar, cambiar la fuente o migrar entre cargadores. Escoge
+un cargador explícitamente cuando ambos estén disponibles.
 
-Fuentes disponibles:
-- Spotify de escritorio: GSMTC y captura WASAPI del proceso. Mantén Spotify
-  abierto y asígnalo a una salida alternativa que no se escuche físicamente.
-- Música local: MP3, FLAC, WAV, M4A, AAC y WMA mediante Media Foundation. No
-  requiere Spotify, Internet ni una salida silenciosa.
-- YTMDesktop: fuente experimental para la aplicación de escritorio. Usa su
-  sesión multimedia o el título de su ventana y captura solo su árbol de
-  procesos. No admite pestañas del navegador. Déjala sin silenciar y configura
-  manualmente una salida alternativa inaudible. Compatibilidad en juego pendiente.
+- Spotify de escritorio: reproduce en «Este equipo» y usa una salida
+  alternativa que no se oiga físicamente. Mantén el runner en su salida normal.
+- YTMDesktop: utiliza la aplicación de escritorio sin silenciar y asígnala
+  manualmente a una salida alternativa inaudible. No admite pestañas del navegador.
+- Música local: selecciona una carpeta. Media Foundation admite MP3, FLAC,
+  WAV, M4A, AAC y WMA según los códecs disponibles. No necesita Internet,
+  Spotify ni una salida alternativa.
 
-Los controles J/L y X/B solo actúan cuando Spotify Radio está seleccionada y
-la rueda está abierta. Se pueden reasignar desde SpotifyRadio.ini. La tarjeta,
-los avisos y las opciones de YTMDesktop son configurables.
+Los controles J/L y Cuadrado-X/Círculo-B actúan en la rueda con Spotify Radio
+seleccionada. Ctrl+Alt+K alterna reproducir y pausar. Los controles son
+experimentales, se pueden configurar o desactivar desde SpotifyRadio.ini y
+pueden responder tarde o fallar. Pueden ocurrir cortes o fallos de inicio de
+audio según el dispositivo, el runner y la fuente.
 
-La actualización nativa de título y artista utiliza una pasada de layout
-validada y notificaciones Text/RawText. Las pruebas automatizadas son
-simulaciones; la actualización visible con la rueda abierta todavía necesita
-validación dentro del juego. VISE y ViceHook compilan desde el núcleo compartido,
-pero la candidata no se declara validada dentro del juego con ninguno de ellos.
-Consulta docs/Community-rc1.md y docs/PR5-sardinecat-integration.md para el
-alcance de pruebas, limitaciones, trazabilidad y atribuciones.
+Usa el mismo instalador para actualizar o desinstalar. Conserva el INI y los
+respaldos originales. La restauración requiere respaldos verificados y que
+ningún otro runner registrado siga usando esos recursos.
 
-Instala y desinstala con SpotifyRadioSetup.exe en una copia aislada del juego.
-Conserva el INI y los respaldos originales. No distribuye recursos del juego,
-ViceHook, VISE, VODKA ni YTMDesktop.
-
-Licencia del proyecto: GPL-3.0-or-later. Los créditos y licencias de terceros
-están en LICENSE, installer/third-party y los documentos de la candidata.
+Licencia GPL-3.0-or-later. Consulta CREDITS.md e INSTALL.txt en el repositorio y
+los avisos en «Licencias» del instalador. Linux y Proton quedan pendientes.
 
 ENGLISH
 
-Spotify Radio plays Spotify desktop or local music through the existing spatial
-audio system. Its exterior attenuation range remains 35 meters. Spotify remains
-the default source; change the source in the installer while the runner is closed.
+Spotify Radio uses the WKTT station for Spotify desktop, YouTube Music through
+YTMDesktop, and local music. The title and artist refresh while the wheel stays
+open. Vehicles retain positional exterior audio with a default range of
+35 meters. Headphones use stereo, and supported speakers play from the tuning
+position.
 
-The package includes a bilingual standalone graphical installer. End users do
-not need Node.js, Visual Studio, Git, or development tools. Requires Windows x64,
-the supported game's original resources, and a runner with ViceHook or VISE
-already installed. The installer does not install loaders. If both are present,
-select the loader explicitly.
+SpotifyRadioSetup.exe includes its own runtime. It requires Windows x64, a
+runner with ViceHook or VISE, and the supported original game resources.
+Close the runner before installing, switching sources, or changing loaders.
+Choose the loader explicitly when both are available.
 
-Available sources:
-- Spotify desktop: GSMTC and WASAPI capture of the app process. Keep Spotify
-  open and assign it to an alternate output that cannot be heard physically.
-- Local music: MP3, FLAC, WAV, M4A, AAC, and WMA through Media Foundation. No
-  Spotify, Internet, or silent output is required.
-- YTMDesktop: experimental desktop-app source. Uses its media session or window
-  title and captures only its process tree. Browser tabs are unsupported. Keep
-  the app unmuted and manually assign an alternate inaudible output. In-game
-  compatibility is pending.
+- Spotify desktop: play on This computer and assign Spotify to a separate,
+  physically inaudible output. Keep the runner on its normal output.
+- YTMDesktop: use the unmuted desktop app and manually assign it to an alternate,
+  inaudible output. Browser tabs are unsupported.
+- Local music: choose a folder. Media Foundation can decode MP3, FLAC, WAV,
+  M4A, AAC and WMA when the appropriate codec is available. No Internet,
+  Spotify or alternate output is required.
 
-J/L and X/B controls act only while Spotify Radio is selected and the radio wheel
-is open. Reassign them in SpotifyRadio.ini. The media card, notices, and
-YTMDesktop options are configurable.
+J/L and Square-X/Circle-B act in the wheel with Spotify Radio selected.
+Ctrl+Alt+K toggles play and pause. The controls are experimental, can miss an
+input or respond late, and can be changed or disabled in SpotifyRadio.ini.
+Brief audio dropouts or startup failures may depend on the device, loader,
+game build or source.
 
-Native title and artist refresh uses a signature-checked layout pass and
-Text/RawText notifications. Automated tests are simulations; visible refresh
-with the wheel open still needs in-game validation. ViceHook and VISE adapters
-build from the shared core, but in-game compatibility is not claimed for this
-candidate. See docs/Community-rc1.md and docs/PR5-sardinecat-integration.md for
-test scope, limitations, changes, and attributions.
+Use the same installer to update or uninstall. Keep the INI and the original
+backups. Restoration requires verified backups and no other registered
+runners using those resources.
 
-Install or uninstall with SpotifyRadioSetup.exe in an isolated game copy.
-Keep the INI and original-resource backups. Game resources, ViceHook, VISE,
-VODKA, and YTMDesktop are not included.
-
-Project license: GPL-3.0-or-later. Third-party notices and licenses are in
-LICENSE, installer/third-party, and the candidate documentation.
+GPL-3.0-or-later. See CREDITS.md and INSTALL.txt in the repository and the
+installer’s Licenses section. Linux and Proton support is deferred.

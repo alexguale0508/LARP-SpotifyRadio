@@ -1,5 +1,7 @@
 # PR #5 integration notes — SardineCat / YTMDesktop
 
+> Historical integration notes. The VODKA manual test later confirmed visible refresh with the radio wheel open. See the [v2.0.0 release notes](Release-v2.0.0.md) for current coverage.
+
 Reference: [alexguale0508/LARP-SpotifyRadio PR #5](https://github.com/alexguale0508/LARP-SpotifyRadio/pull/5), head `1aa4ffecb12957679c8c3b3a5a07ce90784a476f`.
 
 ## Comparison and selected changes

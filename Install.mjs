@@ -18,9 +18,14 @@ const config = 'SpotifyRadio.ini';
 const legacyYtmFiles = ['zYTMusicRadioTrial.dll', 'YTMusicSpatialAudio.exe', 'YTMusicRadioMetadata.exe', 'YTMusicRadio.ini'];
 const iniBackupPrefix = 'Destination INI backup: ';
 const logs = ['SpotifyRadioDesktop.log', 'SpotifySpatialAudio.log'];
+const stationTexture = 'data/ttdb/ui/ttdb_ui.ttpf';
+const stationArtwork = {
+    previous: '913340f6b74602446485e6237b02117a074008d1586bc837184d1ed1bfdfc779',
+    current: '979f75acce4dc7c46065b3e819d44b44b6041496deb885fdf8ec368a8fe5d512',
+};
 const resources = [
     ['data.rpf', 'e5af629ef458bb7be55cae3dc890c69613c8028060ac765d54a4ccd73991640c'],
-    ['data/ttdb/ui/ttdb_ui.ttpf', 'dc983ed7f6b78d1693fa5757f17c03bafb790e851594fdf4d412579b61d867f6'],
+    [stationTexture, 'dc983ed7f6b78d1693fa5757f17c03bafb790e851594fdf4d412579b61d867f6'],
 ];
 function requireStopped(root) {
     if (process.platform !== 'win32') throw new Error('This package requires Windows.');
@@ -273,6 +278,7 @@ async function verifiedFiles(mods, manifest, names, action) {
 
 export async function runSetup(action, layout, game, {
     payload = packageRoot, resourceList = resources, beforeCommit = () => requireStopped(layout.root), requestedLoader,
+    artwork = stationArtwork,
     patchResource = (item, stage) => item.name === 'data.rpf'
         ? prepareName(item.file, stage)
         : prepareWkttLogo(item.file, path.join(payload, 'assets', 'SpotifyRadio.rgb'), stage),
@@ -305,6 +311,27 @@ export async function runSetup(action, layout, game, {
         const data = await storeJson(transaction, file, value, preparations);
         transaction.move(data.stage, file, hashText(data.content));
     };
+    let artworkMessage = '';
+    const refreshArtwork = async resourceHashes => {
+        const item = targets.find(candidate => candidate.name === stationTexture);
+        if (!item || resourceHashes[stationTexture] !== artwork.previous) return false;
+        if (!exists(item.backup) || await hash(transaction.file(item.backup)) !== item.original) {
+            artworkMessage = '\nThe previous station artwork was kept because the original backup could not be verified.';
+            return false;
+        }
+        await verifyPatched([item], resourceHashes, false);
+        const stage = transaction.stage(item.file);
+        preparations.push(async () => {
+            await patchResource({...item, file: item.backup}, stage);
+            assert(await hash(stage) === artwork.current, 'The new station artwork archive failed verification.');
+            assert(await hash(item.file) === artwork.previous, 'Game resource was changed while preparing the station artwork.');
+        });
+        transaction.move(item.file, transaction.hold(item.file), artwork.previous);
+        transaction.move(stage, item.file, artwork.current);
+        resourceHashes[stationTexture] = artwork.current;
+        artworkMessage = '\nUpdated the station artwork and preserved the original backup.';
+        return true;
+    };
     if (action === 'install') {
         assert(game, 'Select the game resources folder.');
         if (shared) {
@@ -312,6 +339,7 @@ export async function runSetup(action, layout, game, {
                 'The runner installation manifest is missing, but this runner is registered in the shared game manifest.');
             await verifyPatched(targets, shared.patched, shared.version === 1);
             Object.assign(patched, shared.patched);
+            await refreshArtwork(patched);
         } else {
             for (const item of targets) {
                 assert(!exists(item.backup), 'An unregistered Spotify Radio backup already exists: ' + item.backup);
@@ -348,14 +376,19 @@ export async function runSetup(action, layout, game, {
             await stageJson(transaction, runnerStage, journal, state);
             for (const prepare of preparations) await prepare();
         }, beforeCommit);
-        return 'Installed Spotify Radio.';
+        return 'Installed Spotify Radio.' + artworkMessage;
     }
     const owners = shared?.owners ?? [];
     const recoveringOwners = Boolean(game && !owners.some(owner => key(owner) === key(root)));
-    const patchedByRunner = manifest.patched;
+    const recordedPatch = manifest.patched;
     if (shared)
-        assert(targets.every(item => shared.patched?.[item.name] === patchedByRunner?.[item.name]),
+        assert(targets.every(item => shared.patched?.[item.name] === recordedPatch?.[item.name] ||
+            (item.name === stationTexture && recordedPatch?.[item.name] === artwork.previous &&
+             shared.patched?.[item.name] === artwork.current)),
             'The game and runner manifests record different resource hashes.');
+    // Other runners can still hold the approved old artwork hash after one
+    // owner updates the shared archive. Every other hash must still match.
+    const patchedByRunner = shared?.patched ?? recordedPatch;
     if (recoveringOwners) await verifyPatched(targets, patchedByRunner, false);
     const old = await verifiedFiles(mods, manifest, [installedPlugin, ...helpers], action);
     if (action === 'update') {
@@ -378,10 +411,14 @@ export async function runSetup(action, layout, game, {
             ? await stageMigratedConfig(transaction, mods, targetMods, replaced.mods, preparations, payload) : null;
         const queue = await stageBinaries(transaction, targetMods, [...helpers, pluginName], payload, replaced.mods, preparations);
         queue();
+        replaced.patched = {...patchedByRunner};
+        const artworkUpdated = await refreshArtwork(replaced.patched);
         if (recoveringOwners) {
-            await addJson(sharedFile, {version: 2, owners: [...owners, root], patched: patchedByRunner});
+            await addJson(sharedFile, {version: 2, owners: [...owners, root], patched: replaced.patched});
             replaced.shared = true;
             replaced.version = 2;
+        } else if (artworkUpdated) {
+            await addJson(sharedFile, {...shared, patched: replaced.patched});
         }
         await addJson(journal, replaced);
         await transaction.execute(async () => {
@@ -394,7 +431,7 @@ export async function runSetup(action, layout, game, {
         const registration = recoveringOwners
             ? '\nRecovered this runner registration. Shared resources and backups were kept because other owners may exist.' : '';
         const backup = iniMigration?.backup ? '\n' + iniBackupPrefix + iniMigration.backup : '';
-        return updated + registration + backup;
+        return updated + registration + backup + artworkMessage;
     }
     assert(game, 'Select a valid game resources folder.');
     const keep = owners.filter(owner => key(owner) !== key(root));

@@ -1,5 +1,5 @@
 param(
-    [string]$Executable = 'C:\Users\alexg\Downloads\gta6alex\game_scarlett_master.exe'
+    [Parameter(Mandatory=$true)][string]$Executable
 )
 $ErrorActionPreference = 'Stop'
 $expectedHash = 'E95020B2FA4A721DB3DF59FDECF75621730AC559D8835252F6C3B658D5A08993'
