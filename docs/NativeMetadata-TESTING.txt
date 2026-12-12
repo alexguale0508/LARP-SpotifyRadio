@@ -1,0 +1,29 @@
+Spotify Radio v2.0.0-rc.1 — metadatos nativos experimentales
+
+Este paquete añade un backend experimental para el título y artista del selector. No modifica XAPU, PCM ni el motor espacial.
+
+PRIMERA PRUEBA: VISE + VODKA
+
+1. Descomprime el paquete en una carpeta de pruebas.
+2. Usa un runner VODKA de pruebas y una copia aislada de los recursos del juego. No selecciones la carpeta de tu instalación activa.
+3. Cierra VODKA y cualquier auxiliar de Spotify Radio.
+4. Abre SpotifyRadioSetup.exe, selecciona el runner de pruebas y selecciona VISE explícitamente. Instala en la copia aislada del juego.
+5. Mantén [Compatibility] MetadataBackend=NativeQuery en SpotifyRadio.ini. Spotify es la fuente predeterminada; también puedes probar una carpeta local configurada en [Source].
+6. Inicia VODKA con VISE. Sintoniza Spotify Radio, abre la rueda y cambia de canción manualmente. Deja otra canción terminar y observa si título y artista cambian mientras la rueda sigue abierta.
+7. Cambia a otra estación y confirma que sus textos originales no cambian.
+8. Si no se observan la consulta nativa dirigida y la resolución de una etiqueta de texto durante la primera apertura, el plugin cambia automáticamente a LayoutRefresh. La escritura nativa se desactiva antes de activar el respaldo.
+9. Busca en el log del juego:
+   - "Runtime text object validated" confirma que el objeto nativo pasó las comprobaciones de ejecución.
+   - "Native title and artist queries are active" confirma que se habilitaron las consultas nativas.
+   - Si aparece "signature or native ABI validation failed", los hooks no se instalan.
+10. Guarda el log si los metadatos no cambian, el selector se cierra o el juego falla. Incluye el modo de fuente y el loader probado.
+
+RESPALDO
+
+Para volver al sistema anterior, cierra el juego y cambia MetadataBackend a LayoutRefresh en SpotifyRadio.ini. Reinicia el runner. No mantengas dos valores ni copies DLL de otra compilación.
+
+VICEHOOK
+
+Prueba ViceHook después de documentar el resultado con VISE. Cambia el loader desde el instalador en el mismo entorno aislado. Esta compilación de ViceHook está compilada, pero su funcionamiento real con el backend nativo no está todavía validado dentro del juego.
+
+La instalación, el cambio de loader y la restauración solo deben realizarse en copias aisladas durante esta prueba. La compatibilidad con el ejecutable exacto indicado en Native-metadata-experimental.md pasa comprobaciones estáticas; el objeto en tiempo de ejecución y el refresco visible requieren validación manual.

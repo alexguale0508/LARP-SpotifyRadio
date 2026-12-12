@@ -6,16 +6,30 @@
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <vector>
 #include "../src/radio-trial/MetadataRefresh.h"
 
 namespace {
 ULONGLONG clockMs = 1000;
 uintptr_t dispatchSite = 0;
 constexpr uintptr_t replacementStation = 1;
+constexpr uint32_t testTextProperty = 0xb5a7cd47;
+constexpr uint32_t testRawProperty = 0x6844ca32;
+std::vector<char> propertyEvents;
+std::vector<std::string> traceLines;
+bool emitSynchronousRaw = true;
+void (*emitRawNotification)(uintptr_t) = nullptr;
 
 ULONGLONG testClock() { return clockMs; }
 void* testReturnAddress() { return reinterpret_cast<void*>(dispatchSite); }
-void logLine(const char*) {}
+void logLine(const char* line) { traceLines.emplace_back(line); }
+
+bool sawTrace(const char* fragment) {
+    return std::any_of(traceLines.begin(), traceLines.end(), [fragment](const std::string& line) {
+        return line.find(fragment) != std::string::npos;
+    });
+}
 
 template<class T>
 bool read(uintptr_t address, T& value) {
@@ -37,6 +51,8 @@ bool matches(uintptr_t address, const uint8_t (&wanted)[N]) {
 #undef GetTickCount64
 
 using namespace metadata_preview;
+
+void emitRaw(uintptr_t address) { update(address, &rawProperty); }
 
 template<class T, size_t N>
 void field(std::array<uint8_t, N>& memory, size_t offset, T value) {
@@ -67,10 +83,11 @@ static_assert(offsetof(Widget, object) == 0);
 
 struct Layout {
     std::array<uint8_t, 0x12f0> context{};
-    std::array<uintptr_t, 8> registry{};
+    std::array<uintptr_t, 600> registry{};
 
-    Layout() {
-        field(context, 0x12e4, static_cast<uint32_t>(registry.size()));
+    explicit Layout(uint32_t count = 8) {
+        assert(count <= registry.size());
+        field(context, 0x12e4, count);
         field(context, 0x12e8, reinterpret_cast<uintptr_t>(registry.data()));
     }
 
@@ -83,6 +100,8 @@ struct Layout {
 Widget* overwritten = nullptr;
 uintptr_t* rebuiltSlot = nullptr;
 uintptr_t rebuiltWidget = 0;
+Widget* labelReplacedInOriginal = nullptr;
+uintptr_t* slotReplacedInText = nullptr;
 
 void originalLayout(uintptr_t) {
     if (overwritten) overwritten->replace("Title from game");
@@ -97,9 +116,24 @@ void nativeSetter(uintptr_t address, const char* text) {
         *rebuiltSlot = rebuiltWidget;
         rebuiltSlot = nullptr;
     }
+    if (emitSynchronousRaw && emitRawNotification) emitRawNotification(address);
 }
 
-void nativeProperty(uintptr_t, const uint32_t*) {}
+void nativeProperty(uintptr_t widget, const uint32_t* property) {
+    if (property) {
+        if (*property == testTextProperty) propertyEvents.push_back('T');
+        else if (*property == testRawProperty) propertyEvents.push_back('R');
+        if (*property == testRawProperty && labelReplacedInOriginal &&
+            widget == labelReplacedInOriginal->address()) {
+            labelReplacedInOriginal->replace("");
+            labelReplacedInOriginal = nullptr;
+        }
+        if (*property == testTextProperty && slotReplacedInText) {
+            *slotReplacedInText = rebuiltWidget;
+            slotReplacedInText = nullptr;
+        }
+    }
+}
 
 void publish(DesktopBridge& bridge, const char* title, const char* artist) {
     InterlockedIncrement(&bridge.sequence);
@@ -148,6 +182,7 @@ void verifyLayout() {
     original = nativeProperty;
     originalPass = originalLayout;
     setRaw = nativeSetter;
+    emitRawNotification = emitRaw;
 
     DesktopBridge spotify{};
     desktop.store(&spotify);
@@ -159,26 +194,43 @@ void verifyLayout() {
     assert(label.shows(spotifyLabel));
     layout.registry[0] = label.address();
     publish(spotify, "Spotify first", "First artist");
+    queueTrackChange(spotify, true);
     for (unsigned retry = 0; retry < 15; ++retry) layout.pass(110);
     assert(title.writes == 0 && artist.writes == 0);
     layout.registry[1] = title.address();
     layout.registry[2] = artist.address();
+    propertyEvents.clear();
     layout.pass(110);
     assert(title.shows("Spotify first") && artist.shows("First artist"));
+    assert((propertyEvents == std::vector<char>{'T', 'R', 'T', 'R'}));
     for (unsigned frame = 0; frame < 20; ++frame) layout.pass();
     assert(title.writes == 1 && artist.writes == 1);
 
     publish(spotify, "Manual skip", "Second artist");
+    queueTrackChange(spotify, true);
     overwritten = &title; // The game writes its own value during the original layout.
     layout.pass();
-    assert(title.shows("Manual skip") && artist.shows("Second artist"));
-    overwritten = &title; // The game tries again with no new bridge revision.
-    layout.pass();
+    assert(title.shows("Title from game") && artist.shows("Second artist"));
+    layout.pass(300); // A bounded retry repairs the game's later layout write.
+    if (!(title.shows("Manual skip") && title.writes == 3 && artist.writes == 2))
+        std::fprintf(stderr, "manual metadata state: title='%s' artist='%s' writes=%u/%u\n", title.visible, artist.visible, title.writes, artist.writes);
     assert(title.shows("Manual skip") && title.writes == 3 && artist.writes == 2);
+
+    // Some native setters do not emit RawText synchronously. The adapted
+    // sequence still reports one Text and one RawText notification per field.
+    emitSynchronousRaw = false;
+    publish(spotify, "No synchronous raw event", "Fallback artist");
+    queueTrackChange(spotify, true);
+    propertyEvents.clear();
+    layout.pass();
+    assert(title.shows("No synchronous raw event") && artist.shows("Fallback artist"));
+    assert((propertyEvents == std::vector<char>{'T', 'R', 'T', 'R'}));
+    emitSynchronousRaw = true;
 
     // Wheel closed. Multiple publications leave only the latest pair upon reconstruction.
     publish(spotify, "Automatic advance", "Third artist");
     publish(spotify, "Next automatic track", "Fourth artist");
+    queueTrackChange(spotify, true);
     Layout rebuilt;
     Widget newLabel(mediaTitle, 3, spotifyLabel), newTitle(songTitle, 4, ""), newArtist(artistName, 5, "");
     rebuilt.registry[3] = newLabel.address();
@@ -189,33 +241,37 @@ void verifyLayout() {
     newArtist.notify(textProperty);
     rebuilt.pass(2000);
     assert(newTitle.shows("Next automatic track") && newArtist.shows("Fourth artist"));
-    assert(title.writes == 3 && artist.writes == 2);
+    assert(title.writes == 4 && artist.writes == 3);
 
     Widget replacementArtist(artistName, 5, "");
     rebuiltSlot = &rebuilt.registry[5];
     rebuiltWidget = replacementArtist.address();
     publish(spotify, "Setter rebuilt the wheel", "New widget artist");
+    queueTrackChange(spotify, true);
     rebuilt.pass();
-    assert(newArtist.writes == 1 && replacementArtist.writes == 0);
-    rebuilt.pass();
+    assert(newArtist.writes == 1 && replacementArtist.writes == 1);
     assert(replacementArtist.shows("New widget artist"));
 
     newLabel.replace("Other station");
     publish(spotify, "While tuned away", "Spotify artist");
+    queueTrackChange(spotify, true);
     rebuilt.pass();
     assert(newTitle.shows("Setter rebuilt the wheel") && replacementArtist.shows("New widget artist"));
     newLabel.notify(rawProperty);
     assert(selectorLabelAt.load() == 0);
     newLabel.replace(spotifyLabel);
     newLabel.notify(rawProperty);
+    queueTrackChange(spotify, true);
     field(newTitle.object, 0x12c, radioOffStyle);
     rebuilt.pass();
     assert(newTitle.shows("Setter rebuilt the wheel"));
     field(newTitle.object, 0x12c, 0u);
     spotify.pauseStatus = 2;
+    queueTrackChange(spotify, false);
     rebuilt.pass(110);
     assert(newTitle.shows("Setter rebuilt the wheel"));
     spotify.pauseStatus = 1;
+    queueTrackChange(spotify, true);
     rebuilt.pass();
     assert(newTitle.shows("While tuned away"));
 
@@ -224,17 +280,20 @@ void verifyLayout() {
     rebuilt.pass();
     assert(newTitle.shows("While tuned away"));
     publish(local, "Local file", "");
+    queueTrackChange(local, true);
     rebuilt.pass();
     assert(newTitle.shows("Local file") && replacementArtist.shows(""));
     publish(local, "Local automatic advance", "Local artist");
+    queueTrackChange(local, true);
     rebuilt.pass();
     assert(newTitle.shows("Local automatic advance") && replacementArtist.shows("Local artist"));
     field(replacementArtist.object, 0x190, uintptr_t{1});
     publish(local, "Invalid native data", "Will be retried");
+    queueTrackChange(local, true);
     rebuilt.pass();
     assert(newTitle.shows("Local automatic advance"));
     field(replacementArtist.object, 0x190, reinterpret_cast<uintptr_t>(replacementArtist.visible));
-    rebuilt.pass();
+    rebuilt.pass(300); // Retry a transiently invalid live text pointer without holding a stale widget.
     assert(newTitle.shows("Invalid native data") && replacementArtist.shows("Will be retried"));
 
     // Property notifications may be absent when the wheel is rebuilt with the station still selected.
@@ -245,6 +304,7 @@ void verifyLayout() {
     diagnosticSelected.store(true);
     selectorLabelAt.store(0);
     publish(local, "New native slots", "Artist at new slot");
+    queueTrackChange(local, true);
     rebuilt.pass();
     assert(lateTitle.shows("New native slots") && lateArtist.shows("Artist at new slot"));
 
@@ -254,8 +314,9 @@ void verifyLayout() {
     lateArtist.replace("Original artist");
     lateTitle.notify(textProperty);
     publish(local, "Concurrent publication", "Different artist");
+    queueTrackChange(local, true);
     lateArtist.notify(textProperty);
-    assert(lateTitle.shows("New native slots") && lateArtist.shows("Artist at new slot"));
+    assert(lateTitle.shows("Original title") && lateArtist.shows("Original artist"));
     rebuilt.pass();
     assert(lateTitle.shows("Concurrent publication") && lateArtist.shows("Different artist"));
     newLabel.replace("Other station");
@@ -266,10 +327,91 @@ void verifyLayout() {
     assert(lateTitle.shows("Other station title"));
     desktop.store(nullptr);
 }
+
+void verifyNativeStationRecognition() {
+    DesktopBridge bridge{};
+    desktop.store(&bridge);
+    diagnosticSelected.store(true);
+    traceLines.clear();
+    Layout big(600);
+    Widget label(mediaTitle, 517, "WKTT"), title(songTitle, 550, ""), artist(artistName, 570, "");
+    big.registry[517] = label.address();
+    big.registry[550] = title.address();
+    big.registry[570] = artist.address();
+    title.notify(textProperty);
+    artist.notify(textProperty);
+    publish(bridge, "Published by Spotify", "Spotify artist");
+    labelReplacedInOriginal = &label;
+    label.notify(rawProperty);
+    assert(label.shows("") && previewSlot.load() == 517);
+    assert(sawTrace("before=<WKTT> after=<<empty>>"));
+    clockMs += 800; // The selector was observed, but no layout callback followed it.
+    queueTrackChange(bridge, true);
+    assert(sawTrace("No layout callback within 750 ms of selector label"));
+    big.pass();
+    assert(title.writes == 0 && artist.writes == 0 && sawTrace("label rejected"));
+
+    // The layout can bind an original alias without waiting for its branding update.
+    label.replace("WKTT (Sabemos la verdad)");
+    propertyEvents.clear();
+    big.pass(300);
+    assert(title.shows("Published by Spotify") && artist.shows("Spotify artist"));
+    assert((propertyEvents == std::vector<char>{'T', 'R', 'T', 'R'}));
+    assert(sawTrace("slots=600") && sawTrace("After layout seq=2 title=1 artist=1"));
+
+    // All sources use the same currently published pair. A layout pass can
+    // read a new sequence directly, even before the gameplay script queues it.
+    label.replace("Spotify Radio");
+    publish(bridge, "Published by local music", "Local artist");
+    big.pass();
+    assert(title.shows("Published by local music") && artist.shows("Local artist"));
+    label.replace("NSLV");
+    publish(bridge, "Published by YTMDesktop", "YTMDesktop artist");
+    big.pass();
+    assert(title.shows("Published by YTMDesktop") && artist.shows("YTMDesktop artist"));
+
+    // Another station may be highlighted while gameplay still reports Spotify.
+    // A stale Spotify label in the same registry must not authorize writing.
+    Widget staleLabel(mediaTitle, 519, spotifyLabel);
+    big.registry[519] = staleLabel.address();
+    previewSlot.store(519);
+    label.replace("Other station");
+    publish(bridge, "Wrong station write", "Wrong artist");
+    big.pass();
+    assert(title.shows("Published by YTMDesktop") && artist.shows("YTMDesktop artist"));
+    assert(sawTrace("received=<Other station>"));
+
+    Layout movedLayout;
+    Widget movedLabel(mediaTitle, 1, "WKTT"), movedTitle(songTitle, 2, ""), movedArtist(artistName, 3, "");
+    movedLayout.registry[1] = movedLabel.address();
+    movedLayout.registry[2] = movedTitle.address();
+    movedLayout.registry[3] = movedArtist.address();
+    movedTitle.notify(textProperty);
+    publish(bridge, "New label slot", "New artist slot");
+    movedLayout.pass();
+    assert(movedTitle.shows("New label slot") && movedArtist.shows("New artist slot"));
+    assert(sawTrace("label[f73ec61a]=1/recovered"));
+
+    // The Text callback itself can destroy a widget. Only the next pass may
+    // send RawText to a newly resolved widget, never to the obsolete one.
+    Widget replacementTitle(songTitle, 2, "");
+    slotReplacedInText = &movedLayout.registry[2];
+    rebuiltWidget = replacementTitle.address();
+    publish(bridge, "Rebuilt inside Text", "Same new track");
+    propertyEvents.clear();
+    movedLayout.pass();
+    assert((propertyEvents == std::vector<char>{'T'}));
+    assert(movedTitle.shows("New label slot") && replacementTitle.shows(""));
+    assert(sawTrace("title or label moved during Text/RawText"));
+    movedLayout.pass(300);
+    assert(replacementTitle.shows("Rebuilt inside Text") && movedArtist.shows("Same new track"));
+    desktop.store(nullptr);
+}
 }
 
 int main() {
     verifySnapshot();
     verifyLayout();
-    std::puts("Native metadata PASS: coherent pairs, delayed and rebuilt layouts, overwrite recovery, station isolation, source changes and property fallback.");
+    verifyNativeStationRecognition();
+    std::puts("Native metadata PASS: WKTT and Spotify Radio labels, large indexed layouts, three-source snapshots, widget rebuilds, station isolation, diagnostics and ordered Text/RawText.");
 }

@@ -126,16 +126,14 @@ bool checkMutedCapture(IAudioClient* capture, IMMDeviceEnumerator* devices, cons
     return audibleCapture;
 }
 
-DWORD spotifyParent(DWORD first, DWORD second) {
+DWORD sharedProcessTree(DWORD first, DWORD second) {
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return 0;
     std::vector<std::pair<DWORD, DWORD>> parents;
     PROCESSENTRY32W process{};
     process.dwSize = sizeof(process);
     for (BOOL more = Process32FirstW(snapshot, &process); more; more = Process32NextW(snapshot, &process)) {
-        if (!_wcsicmp(process.szExeFile, L"Spotify.exe")) {
-            parents.emplace_back(process.th32ProcessID, process.th32ParentProcessID);
-        }
+        parents.emplace_back(process.th32ProcessID, process.th32ParentProcessID);
     }
     CloseHandle(snapshot);
     const auto root = [&](DWORD pid) {
@@ -156,7 +154,7 @@ DWORD spotifyParent(DWORD first, DWORD second) {
     return rootPid == root(second) ? rootPid : 0;
 }
 
-DWORD spotifySession(IMMDevice* endpoint, HRESULT& failure, const AudioSource& source) {
+DWORD desktopSession(IMMDevice* endpoint, HRESULT& failure, const AudioSource& source) {
     ComPtr<IAudioSessionManager2> manager;
     ComPtr<IAudioSessionEnumerator> sessions;
     failure = endpoint->Activate(__uuidof(IAudioSessionManager2), CLSCTX_INPROC_SERVER, nullptr,
@@ -183,7 +181,8 @@ DWORD spotifySession(IMMDevice* endpoint, HRESULT& failure, const AudioSource& s
         if (!found) continue;
         if (source.matches(path)) {
             if (result && result != pid)
-                result = source.mode == AudioSource::Mode::Spotify ? spotifyParent(result, pid) : 0;
+                result = source.mode == AudioSource::Mode::Spotify || source.mode == AudioSource::Mode::YTMusicDesktop
+                    ? sharedProcessTree(result, pid) : 0;
             else result = pid;
             if (!result) return 0xffffffff;
         }
@@ -262,16 +261,16 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const Radio
                                 IID_PPV_ARGS(&devices)))) return 1;
     const auto endpoints = routing.inspect(*devices.Get());
     if (!endpoints.sessionsComplete) {
-        if (previousStatus != 4) std::printf("Spatial Spotify disabled: endpoint sessions could not be verified (%08lx).\n",
-                                            endpoints.scanError);
+        if (previousStatus != 4) std::printf("Spatial %ls disabled: endpoint sessions could not be verified (%08lx).\n",
+                                            routing.sourceLabel(), endpoints.scanError);
         previousStatus = 4;
         return 3;
     }
     if (!routing.releaseIfDifferent(endpoints.sink)) return 3;
     if (endpoints.output.empty() || endpoints.sink.empty()) {
         if (previousStatus != 3)
-            std::printf("Spatial Spotify disabled: no verified silent output (%s). Close the runner and verify the "
-                        "alternate output in the installer.\n", endpoints.sinkProblem);
+            std::printf("Spatial %ls disabled: no verified alternate output (%s). Close the runner and verify the "
+                        "selected app's output in the installer.\n", routing.sourceLabel(), endpoints.sinkProblem);
         previousStatus = 3;
         return 3;
     }
@@ -282,7 +281,7 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const Radio
                 ComPtr<IAudioClient> capture;
                 sinkCaptures = SUCCEEDED(openProcessCapture(GetCurrentProcessId(), capture)) &&
                     checkMutedCapture(capture.Get(), devices.Get(), endpoints.sink.c_str());
-                if (!sinkCaptures) std::printf("Muted endpoint did not preserve process capture. Spotify route unchanged.\n");
+                if (!sinkCaptures) std::printf("Muted endpoint did not preserve process capture. %ls route unchanged.\n", routing.sourceLabel());
             }
             const auto confirmed = routing.inspect(*devices.Get());
             if (sinkCaptures && confirmed.sessionsComplete && confirmed.sink == endpoints.sink &&
@@ -292,7 +291,7 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const Radio
             }
         }
         if (previousStatus != 2)
-            std::printf("Waiting for an exclusive Spotify session on the silent endpoint.\n");
+            std::printf("Waiting for one selected media session on the alternate endpoint.\n");
         previousStatus = 2;
         return 3;
     }
@@ -335,7 +334,7 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const Radio
                 SpotifyRenderQueue::slotCount, SpotifyRenderQueue::slotFrames);
             status = capture->Start();
         }
-        if (SUCCEEDED(status)) std::printf("Spatial Spotify active: verified alternate source and main Windows output.\n");
+        if (SUCCEEDED(status)) std::printf("Spatial %ls active: verified alternate source and main Windows output.\n", routing.sourceLabel());
         SpotifyRenderQueue queue;
         spotify_radio::StereoGain previous{};
         spotify_radio::SpatialProcessor processor(spatial ? spotify_radio::SpatialSettings::load()
@@ -549,8 +548,8 @@ int checkSpotifyRoute(AudioRouting& routing, SpatialBridge* spatial, const Radio
         diagnostics.report();
     }
     master->DestroyVoice();
-    std::printf("Spotify WASAPI -> XAudio2: hr=%08lx capture=%u output=%u energy=%.0f\n",
-                status, captured, submitted, energy);
+    std::printf("%ls WASAPI -> XAudio2: hr=%08lx capture=%u output=%u energy=%.0f\n",
+                routing.sourceLabel(), status, captured, submitted, energy);
     return SUCCEEDED(status) && submitted && (spatial || energy > 0) ? 0 : 5;
 }
 
@@ -928,7 +927,7 @@ int folderTest(const std::wstring& folder, int seconds) {
 }
 
 void appControls(DWORD pid, const RadioLifetime& game, SpatialBridge& spatial, const std::wstring& ini,
-                 folder_radio::ControlInput controls, std::atomic<float>& volume) {
+                 folder_radio::ControlInput controls, std::atomic<float>& volume, float volumeLimit, bool ytmSource) {
     HANDLE map = nullptr;
     volatile LONG* wheel = nullptr;
     unsigned serial = 0;
@@ -957,10 +956,11 @@ void appControls(DWORD pid, const RadioLifetime& game, SpatialBridge& spatial, c
         }
         if (pressed & 24) {
             const float change = ((pressed & 8) ? 0.05f : 0.0f) - ((pressed & 16) ? 0.05f : 0.0f);
-            const float next = std::clamp(volume.load(std::memory_order_relaxed) + change, 0.0f, 1.0f);
+            const float next = std::clamp(volume.load(std::memory_order_relaxed) + change, 0.0f, volumeLimit);
             wchar_t value[16]{};
-            swprintf_s(value, L"%.2f", next);
-            if (WritePrivateProfileStringW(L"Spatial", L"RadioVolume", value, ini.c_str()))
+            swprintf_s(value, ytmSource ? L"%.0f" : L"%.2f", ytmSource ? next * 100.0f : next);
+            if (WritePrivateProfileStringW(ytmSource ? L"YTMDesktop" : L"Spatial",
+                                           ytmSource ? L"MasterVolume" : L"RadioVolume", value, ini.c_str()))
                 volume.store(next, std::memory_order_relaxed);
         }
     }
@@ -1048,16 +1048,18 @@ int main(int argc, char** argv) {
     int result = (game && spatial && source.mode != AudioSource::Mode::Disabled) ? 0 : 3;
     if (game && spatial && source.mode == AudioSource::Mode::Folder) {
         result = runFolderMode(pid, game, spatial, ini);
-    } else if (game && spatial && (source.mode == AudioSource::Mode::Spotify || source.mode == AudioSource::Mode::External)) {
+    } else if (game && spatial && source.isDesktopSource()) {
         SetLastError(ERROR_SUCCESS);
         const HANDLE owner = CreateMutexW(nullptr, TRUE, L"Local\\LarpSpotifyAudioRouteOwner");
         if (owner && GetLastError() != ERROR_ALREADY_EXISTS) {
             AudioRouting routing(ini.c_str());
             std::atomic<float> volume{spotify_radio::SpatialSettings::load().radioVolume};
+            const float volumeLimit = source.mode == AudioSource::Mode::YTMusicDesktop ? 2.0f : 1.0f;
             const folder_radio::ControlInput bindings(ini);
             std::thread input;
             if (bindings.isEnabled())
-                input = std::thread(appControls, pid, std::cref(game), std::ref(*spatial), std::cref(ini), bindings, std::ref(volume));
+                input = std::thread(appControls, pid, std::cref(game), std::ref(*spatial), std::cref(ini), bindings,
+                    std::ref(volume), volumeLimit, source.mode == AudioSource::Mode::YTMusicDesktop);
             int previousStatus = 0;
             std::wstring checkedSink;
             bool sinkCaptures = false;

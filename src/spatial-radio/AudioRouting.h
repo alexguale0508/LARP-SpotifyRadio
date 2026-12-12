@@ -20,11 +20,12 @@ public:
 
     explicit AudioRouting(const wchar_t* settings, bool recover = true) : source_(AudioSource::load(settings)) {
         wchar_t value[512]{};
-        GetPrivateProfileStringW(L"AudioRouting", L"SilentEndpointId", L"", value, ARRAYSIZE(value), settings);
+        const wchar_t* section = source_.mode == AudioSource::Mode::YTMusicDesktop ? L"YTMDesktop" : L"AudioRouting";
+        GetPrivateProfileStringW(section, L"SilentEndpointId", L"", value, ARRAYSIZE(value), settings);
         manualSink_ = value;
-        GetPrivateProfileStringW(L"AudioRouting", L"OutputEndpointId", L"", value, ARRAYSIZE(value), settings);
+        GetPrivateProfileStringW(section, L"OutputEndpointId", L"", value, ARRAYSIZE(value), settings);
         manualOutput_ = value;
-        allowUnmuted_ = GetPrivateProfileIntW(L"AudioRouting", L"ConfirmSilentEndpoint", 0, settings) == 1;
+        allowUnmuted_ = GetPrivateProfileIntW(section, L"ConfirmSilentEndpoint", 0, settings) == 1;
         journal_ = settings;
         const auto filename = journal_.find_last_of(L"\\/");
         journal_.resize(filename == std::wstring::npos ? 0 : filename + 1);
@@ -36,6 +37,10 @@ public:
     ~AudioRouting() { restore(); }
 
     const AudioSource& source() const { return source_; }
+    const wchar_t* sourceLabel() const {
+        return source_.mode == AudioSource::Mode::YTMusicDesktop ? L"YTMDesktop" :
+               source_.mode == AudioSource::Mode::External ? L"external player" : L"Spotify";
+    }
 
     bool autoRouting() const { return source_.mode == AudioSource::Mode::Spotify && manualSink_.empty(); }
 
@@ -76,19 +81,20 @@ public:
     bool confirmAssignedRoute(IMMDeviceEnumerator& devices, const wchar_t* settings) const {
         const auto state = inspect(devices);
         if (!state.sessionsComplete || state.observedAlternative.empty()) {
-            std::printf("No single alternate Spotify output could be verified (scan error %08lx). "
-                "Play Spotify locally, assign it to a separate silent output, and try again.\n", state.scanError);
+            std::printf("No single alternate %ls output could be verified (scan error %08lx). "
+                "Play the selected app locally, assign only it to a separate inaudible output, and try again.\n",
+                sourceLabel(), state.scanError);
             return false;
         }
         // Write approval last. Until it succeeds, the normal mute check applies.
-        constexpr wchar_t section[] = L"AudioRouting";
+        const wchar_t* section = source_.mode == AudioSource::Mode::YTMusicDesktop ? L"YTMDesktop" : L"AudioRouting";
         if (!WritePrivateProfileStringW(section, L"ConfirmSilentEndpoint", L"0", settings) ||
             !WritePrivateProfileStringW(section, L"SilentEndpointId", state.observedAlternative.c_str(), settings) ||
             !WritePrivateProfileStringW(section, L"ConfirmSilentEndpoint", L"1", settings)) {
-            std::printf("Could not save the confirmed Spotify output in SpotifyRadio.ini.\n");
+            std::printf("Could not save the confirmed %ls output in SpotifyRadio.ini.\n", sourceLabel());
             return false;
         }
-        std::printf("Confirmed the alternate output used by Spotify. The main Windows output was unchanged.\n");
+        std::printf("Confirmed the alternate output used by %ls. The main Windows output was unchanged.\n", sourceLabel());
         return true;
     }
 
@@ -144,7 +150,7 @@ public:
             if (FAILED(collection->Item(i, &device))) return state;
             auto id = endpointId(*device.Get());
             if (id.empty()) return state;
-            const auto session = spotifySession(device.Get(), state.scanError, source_);
+            const auto session = desktopSession(device.Get(), state.scanError, source_);
             if (session == 0xffffffff) {
                 if (SUCCEEDED(state.scanError)) state.scanError = HRESULT_FROM_WIN32(ERROR_MORE_DATA);
                 return state;
@@ -182,7 +188,7 @@ public:
     bool redirect(DWORD pid, const std::wstring& sink) {
         if (!autoRouting()) return false;
         if (!pid || pid == 0xffffffff || sink.empty() || !manualSink_.empty()) return false;
-        const auto image = spotifyImage(pid);
+        const auto image = processImage(pid);
         if (image.empty()) return false;
         if (changed_) return sink == sink_ && image == image_;
         if (!activatePolicy()) return false;
@@ -304,27 +310,25 @@ private:
             SUCCEEDED(volume->GetMute(&mute)) && mute;
     }
 
-    static std::wstring spotifyImage(DWORD pid) {
+    std::wstring processImage(DWORD pid) const {
         wchar_t image[MAX_PATH]{};
         DWORD size = ARRAYSIZE(image);
         const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!process) return {};
         const BOOL read = QueryFullProcessImageNameW(process, 0, image, &size);
         CloseHandle(process);
-        const auto base = wcsrchr(image, L'\\');
-        return read && base && !_wcsicmp(base + 1, L"Spotify.exe") ? image : L"";
+        return read && source_.matches(image) ? image : L"";
     }
 
     DWORD restorationProcess() const {
-        if (!_wcsicmp(spotifyImage(pid_).c_str(), image_.c_str())) return pid_;
+        if (!_wcsicmp(processImage(pid_).c_str(), image_.c_str())) return pid_;
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == INVALID_HANDLE_VALUE) return 0;
         PROCESSENTRY32W candidate{};
         candidate.dwSize = sizeof(candidate);
         DWORD result = 0;
         for (BOOL more = Process32FirstW(snapshot, &candidate); more && !result; more = Process32NextW(snapshot, &candidate)) {
-            if (!_wcsicmp(candidate.szExeFile, L"Spotify.exe") &&
-                !_wcsicmp(spotifyImage(candidate.th32ProcessID).c_str(), image_.c_str())) result = candidate.th32ProcessID;
+            if (!_wcsicmp(processImage(candidate.th32ProcessID).c_str(), image_.c_str())) result = candidate.th32ProcessID;
         }
         CloseHandle(snapshot);
         return result;

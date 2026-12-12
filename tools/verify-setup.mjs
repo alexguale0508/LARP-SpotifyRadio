@@ -3,7 +3,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { configureMusicFolder, configureSource, installationLayout, runSetup } from '../Install.mjs';
+import { configureMusicFolder, configureSource, configureYtmPreferences, installationLayout, runSetup } from '../Install.mjs';
 import { digest, SetupTransaction, withLock } from './setup-transaction.mjs';
 
 const project = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -262,6 +262,14 @@ if (process.argv[2] === '--interrupt') await recur(process.argv[3]);
 else {
     const root = fs.mkdtempSync(path.join(fixtures, 'setup-test-'));
     try {
+        const legacy = await create(path.join(root, 'legacy-ytmdesktop'));
+        const legacyBinary = path.join(legacy.vice, 'mods', 'zYTMusicRadioTrial.dll');
+        fs.writeFileSync(legacyBinary, 'standalone YTMDesktop fixture');
+        const legacyLayout = installationLayout(legacy.vice);
+        assert.deepEqual(legacyLayout.legacyYtm, [legacyBinary]);
+        await assert.rejects(runSetup('install', legacyLayout, legacy.game, await settings(legacy)), /standalone YTMDesktop Spotify Radio variant/);
+        assert.equal(fs.readFileSync(legacyBinary, 'utf8'), 'standalone YTMDesktop fixture');
+        assert(!fs.existsSync(path.join(legacy.vice, 'mods', 'zSpotifyRadioTrial.dll')));
         await test(await create(path.join(root, 'lifecycle')));
         await selectionAndMigration(await create(path.join(root, 'loader-selection')));
         await missingOwnership(await create(path.join(root, 'missing-shared-manifest')), true);
@@ -286,7 +294,8 @@ else {
             const remaining = 'Shuffle=0\r\nSubfolders=1\r\nExecutablePath=C:\\Música\\app.exe\r\n' +
                 '[Spatial]\r\nMaxDistance=35\r\nRadioVolume=0.42\r\n[Card]\r\nEnabled=1\r\n[Controls]\r\nNextKey=75\r\n' +
                 '[AudioRouting]\r\nConfirmSilentEndpoint=1\r\n[Perfil]\r\nNombre=Configuración de José\r\n';
-            const original = '; selección anterior\r\n[Source]\r\nMode=app\r\nFolder=C:\\antes\r\n' + remaining;
+            const ytmPreferences = '[YTMDesktop]\r\nMasterVolume=135\r\nSilentEndpointId=ytm-route\r\n';
+            const original = '; selección anterior\r\n[Source]\r\nMode=app\r\nFolder=C:\\antes\r\n' + remaining + ytmPreferences;
             const expected = original.replace('Mode=app\r\nFolder=C:\\antes', 'Mode=folder\r\nFolder=' + musicDir);
             const variants = [Buffer.from(original, 'utf8'), Buffer.from('\uFEFF' + original, 'utf8'),
                 Buffer.from('\uFEFF' + original, 'utf16le'), Buffer.from('\uFEFF' + original, 'utf16le').swap16()];
@@ -311,16 +320,41 @@ else {
             const {sourceMode, musicFolder} = JSON.parse(report.stdout);
             assert.equal(sourceMode, 'app');
             assert.equal(musicFolder, fs.realpathSync(musicDir));
+            await withLock(layout.root, () => configureSource(layout, 'ytmdesktop', undefined, () => {}));
+            await withLock(layout.root, () => configureYtmPreferences(layout, true, true, () => {}));
+            const ytmIni = fs.readFileSync(ini, 'utf16le');
+            assert.match(ytmIni, /Mode=ytmdesktop/i);
+            assert.match(ytmIni, /Folder=.*Música de prueba/);
+            assert.match(ytmIni, /RadioVolume=0\.42/);
+            assert.match(ytmIni, /ConfirmSilentEndpoint=1/);
+            assert.match(ytmIni, /MasterVolume=135/);
+            assert.match(ytmIni, /AutoPlayOnTune=1/);
+            assert.match(ytmIni, /Popups=1/);
+            const ytmStatus = JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs', 'status', layout.root], {encoding:'utf8'}).stdout);
+            assert.equal(ytmStatus.sourceMode, 'ytmdesktop');
+            assert.equal(ytmStatus.ytmAutoplay, true);
+            assert.equal(ytmStatus.ytmPopups, true);
+            await withLock(layout.root, () => configureSource(layout, 'app', undefined, () => {}));
+            const backToSpotify = fs.readFileSync(ini, 'utf16le');
+            assert.match(backToSpotify, /Mode=app/i);
+            assert.match(backToSpotify, /MasterVolume=135/);
+            assert.match(backToSpotify, /RadioVolume=0\.42/);
             await withLock(layout.root, () => configureSource(layout, 'folder', undefined, () => {}));
-            assert.deepEqual(fs.readFileSync(ini), saved);
+            const folderIni = fs.readFileSync(ini);
+            const folderText = folderIni.toString('utf16le');
+            assert.match(folderText, /Mode=folder/i);
+            assert.match(folderText, /MasterVolume=135/);
+            assert.match(folderText, /AutoPlayOnTune=1/);
+            assert.match(folderText, /Popups=1/);
             await assert.rejects(withLock(layout.root, () => configureSource(layout, 'app', undefined, () => {
                 throw new Error('Runner started while switching source');
             })), /Runner started/);
-            assert.deepEqual(fs.readFileSync(ini), saved);
+            assert.deepEqual(fs.readFileSync(ini), folderIni);
             await assert.rejects(withLock(layout.root, () => configureMusicFolder(layout, musicDir, () => {
                 throw new Error('Runner started while saving');
             })), /Runner started/);
-            assert.deepEqual(fs.readFileSync(ini), saved);
+            assert.deepEqual(fs.readFileSync(ini), folderIni);
         }
         const upgraded = installationLayout(music.vice);
         const helper = path.join(upgraded.mods, 'SpotifySpatialAudio.exe');
@@ -392,6 +426,6 @@ else {
                 for (const [name, sha] of options.resourceList) assert.equal(await digest(path.join(fixture.game, name)), sha);
             }
         }
-        console.log('Installer fixtures passed: shared install, update, uninstall, original hashes, foreign edits, Unicode settings, two-way INI backup and interrupted migration recovery.');
+        console.log('Installer fixtures passed: shared install, update, uninstall, original hashes, foreign edits, Unicode/source/YTM settings, legacy YTM guard, two-way INI backup and interrupted migration recovery.');
     } finally { fs.rmSync(root, {recursive: true, force: true}); }
 }

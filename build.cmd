@@ -34,5 +34,20 @@ cl /nologo /EHsc /std:c++17 /O2 /MT "..\tools\verify-vise.cpp" /link /OUT:verify
 verify-vise.exe || exit /b 1
 cl /nologo /W4 /EHsc /std:c++17 /O2 /MT "..\tools\verify-metadata.cpp" /link /OUT:verify-metadata.exe || exit /b 1
 verify-metadata.exe || exit /b 1
+cl /nologo /W4 /EHsc /std:c++17 /O2 /MT "..\tools\verify-controls.cpp" /link /OUT:verify-controls.exe || exit /b 1
+(
+    echo [Controls]
+    echo Enabled=1
+    echo NextKey=71
+    echo PreviousKey=0
+    echo RadioNextPad=32768
+    echo RadioPreviousPad=0
+    echo PlayPauseKey=75
+    echo VolumeUpKey=85
+    echo VolumeDownKey=77
+    echo PadModifier=512
+    echo PlayPausePad=4096
+) > controls-custom.ini
+verify-controls.exe "%CD%\mods\SpotifyRadio.ini" "%CD%\controls-custom.ini" || exit /b 1
 start "" /wait "mods\SpotifyRadioMetadata.exe" --self-test
 exit /b %ERRORLEVEL%

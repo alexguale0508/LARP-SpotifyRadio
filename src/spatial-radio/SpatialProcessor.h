@@ -8,7 +8,7 @@ public:
     explicit SpatialProcessor(SpatialSettings config) : settings(config),
         lowPass(1.0f - std::exp(-6.2831853f * settings.cutoff / 44100.0f)) {}
 
-    void setRadioVolume(float volume) { settings.radioVolume = std::clamp(volume, 0.0f, 1.0f); }
+    void setRadioVolume(float volume) { settings.radioVolume = std::clamp(volume, 0.0f, 2.0f); }
 
     bool render(const short* input, short* output, unsigned frames, StereoGain gain, LONG mode) {
         if (!frames) return false;

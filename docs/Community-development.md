@@ -1,4 +1,6 @@
-# Spotify Radio v2.0.0-rc.1 — compilación de desarrollo
+# Informe histórico de desarrollo (anterior a Community Edition RC.1)
+
+Este documento conserva el informe de una compilación parcial anterior y sus limitaciones ya no describen la candidata actual. Usa `Community-rc1.md` para la matriz vigente y `PR5-sardinecat-integration.md` para la integración más reciente.
 
 Base publicada: v1.1.3-pre-release, commit daf83cda070e458b1bbc59a2a01f267da7ab3aec. Rama local: development/v2.0.0-community. Esta compilación es una entrega parcial y permanece pendiente de los criterios de la candidata completa.
 

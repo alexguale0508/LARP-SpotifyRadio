@@ -24,29 +24,37 @@ std::atomic<const DesktopBridge*> desktop{nullptr};
 std::atomic<bool> receiverOff{false};
 std::atomic<uint32_t> mediaIndex{UINT32_MAX}, titleIndex{UINT32_MAX}, artistIndex{UINT32_MAX};
 std::atomic<bool> watchSelector{false};
+std::atomic<bool> nativeBackend{false};
 std::atomic<ULONGLONG> selectorLabelAt{0}, selectorLayoutAt{0};
 constexpr ULONGLONG selectorLifetimeMs = 250;
-constexpr uint32_t nearbyWheelSlots = 12;
 
 bool selectorRecent(ULONGLONG sample, ULONGLONG now) {
     return sample && sample <= now && now - sample <= selectorLifetimeMs;
 }
+
+void setNativeBackend(bool enabled) {
+    nativeBackend.store(enabled, std::memory_order_release);
+}
 thread_local bool settingText = false;
-thread_local bool spotifyBatch = false;
-thread_local ULONGLONG labelTime = 0;
-thread_local uint32_t batchLabelIndex = UINT32_MAX;
-thread_local bool offInBatch = false;
+thread_local uintptr_t refreshingWidget = 0;
+thread_local bool sawRawUpdate = false;
 thread_local MetadataRefresh metadata;
-thread_local TrackMetadata fallbackTrack{};
 std::atomic<bool> diagnosticSelected{false};
 
-void traceLabelMismatch() {
-    const auto* bridge = desktop.load(std::memory_order_acquire);
-    static thread_local LONG logged = -1;
-    const LONG sequence = bridge ? bridge->sequence : 0;
-    if (sequence == logged) return;
-    logged = sequence;
-    logLine("[SpotifyMetadataDiag] Native label unmatched while gameplay reports Spotify.");
+enum class TracePoint {
+    LabelMatched, LabelRejected, LayoutNearLabel, Queue, NoLayoutAfterLabel, Ineligible, Registry,
+    MissingLabel, OtherLabel, MissingTitle, MissingArtist, Style, Metadata, TextStorage,
+    WidgetChanged, Rebind, AfterLayout, Count
+};
+
+bool traceAllowed(TracePoint point, LONG sequence, bool record = true) {
+    struct TraceState { LONG sequence = 0; ULONGLONG at = 0; };
+    static thread_local TraceState last[static_cast<size_t>(TracePoint::Count)]{};
+    auto& state = last[static_cast<size_t>(point)];
+    const auto now = GetTickCount64();
+    if (state.at && state.sequence == sequence && now - state.at < 4000) return false;
+    if (record) state = {sequence, now};
+    return true;
 }
 
 enum class TextMatch { Equal, Different, Unavailable };
@@ -106,17 +114,42 @@ bool isStockWkttLabel(uintptr_t widget) {
     return false;
 }
 
-void reportOnce(LONG bit, const char* message) {
-    if (!(InterlockedOr(&reported, bit) & bit)) logLine(message);
+enum class StationLabel { Other, StockWktt, Spotify };
+
+StationLabel stationLabel(uintptr_t widget) {
+    if (!widget) return StationLabel::Other;
+    if (rawEquals(widget, spotifyLabel, true)) return StationLabel::Spotify;
+    return isStockWkttLabel(widget) ? StationLabel::StockWktt : StationLabel::Other;
 }
 
-void reportTrackApplied(LONG sequence) {
-    static thread_local LONG reportedSequence = 0;
-    if (reportedSequence == sequence) return;
-    reportedSequence = sequence;
-    char line[100]{};
-    std::snprintf(line, sizeof(line), "[SpotifyMetadataDiag] Native wheel confirmed title and artist for seq=%ld.", sequence);
-    logLine(line);
+// Trace only the station label. Never read more than a short printable sample
+// of a validated label widget, even when its text buffer is unreadable.
+void describeLabel(uintptr_t widget, char (&text)[81]) {
+    uintptr_t raw = 0;
+    if (!widget || !read(widget + 0x190, raw)) {
+        strcpy_s(text, "<unavailable>");
+        return;
+    }
+    if (!raw) {
+        strcpy_s(text, "<empty>");
+        return;
+    }
+    for (size_t i = 0; i + 1 < sizeof(text); ++i) {
+        char value = 0;
+        if (!read(raw + i, value)) {
+            strcpy_s(text, "<unreadable>");
+            return;
+        }
+        if (!value) {
+            if (!i) strcpy_s(text, "<empty>");
+            return;
+        }
+        text[i] = static_cast<unsigned char>(value) < 32 || value == '\x7f' ? ' ' : value;
+    }
+}
+
+void reportOnce(LONG bit, const char* message) {
+    if (!(InterlockedOr(&reported, bit) & bit)) logLine(message);
 }
 
 void writeText(uintptr_t widget, const char* value) {
@@ -133,7 +166,12 @@ void applyText(uintptr_t widget, const char* value) {
 #include "MetadataUiPass.h"
 
 void update(uintptr_t widget, const uint32_t* property) {
-    if (settingText || reinterpret_cast<uintptr_t>(_ReturnAddress()) != gameBase + dispatchReturn) {
+    if (settingText) {
+        if (widget == refreshingWidget && property && *property == rawProperty) sawRawUpdate = true;
+        original(widget, property);
+        return;
+    }
+    if (!property || reinterpret_cast<uintptr_t>(_ReturnAddress()) != gameBase + dispatchReturn) {
         original(widget, property);
         return;
     }
@@ -144,49 +182,46 @@ void update(uintptr_t widget, const uint32_t* property) {
         return;
     }
 
+    const bool stationUpdate = name == mediaTitle && key == rawProperty;
+    uint32_t index = UINT32_MAX;
+    if (read(widget + 0x130, index)) {
+        auto& slot = name == mediaTitle ? mediaIndex : name == songTitle ? titleIndex : artistIndex;
+        slot.store(index, std::memory_order_relaxed);
+    }
+    // Match the incoming label before the original property update, as PR #5
+    // does. The original can replace the raw string before it returns.
+    const auto before = stationUpdate ? stationLabel(widget) : StationLabel::Other;
+    char beforeText[81]{};
+    const auto* bridge = stationUpdate ? desktop.load(std::memory_order_acquire) : nullptr;
+    const LONG sequence = bridge ? bridge->sequence : 0;
+    const bool selected = stationUpdate && diagnosticSelected.load(std::memory_order_relaxed);
+    const bool mayTraceMatched = stationUpdate && traceAllowed(TracePoint::LabelMatched, sequence, false);
+    const bool mayTraceRejected = selected && before == StationLabel::Other &&
+        traceAllowed(TracePoint::LabelRejected, sequence, false);
+    if ((mayTraceMatched && before != StationLabel::Other) || mayTraceRejected) describeLabel(widget, beforeText);
+    else strcpy_s(beforeText, "<not sampled>");
+    if (stationUpdate) observeLabel(before, index);
+
     original(widget, property);
-    uint32_t currentName = 0, index = 0;
-    if (!radioTextName(widget, currentName) || currentName != name || !read(widget + 0x130, index)) return;
-    auto& slot = name == mediaTitle ? mediaIndex : name == songTitle ? titleIndex : artistIndex;
-    slot.store(index, std::memory_order_relaxed);
-
-    if (name == mediaTitle && key == rawProperty) {
-        if (isStockWkttLabel(widget)) applyText(widget, spotifyLabel);
-        spotifyBatch = rawEquals(widget, spotifyLabel, true);
-        labelTime = GetTickCount64();
-        batchLabelIndex = index;
-        selectorLabelAt.store(spotifyBatch ? labelTime : 0, std::memory_order_release);
-        offInBatch = false;
-        fallbackTrack = {};
-        if (spotifyBatch) {
-            reportOnce(1, "[SpotifyMetadataPreview] Native Spotify Radio label observed.");
-        } else if (diagnosticSelected.load(std::memory_order_relaxed)) {
-            traceLabelMismatch();
-        }
-        return;
+    if (!stationUpdate) return; // The layout pass alone writes track metadata.
+    uint32_t currentName = 0, currentIndex = UINT32_MAX;
+    if (!radioTextName(widget, currentName) || currentName != name ||
+        !read(widget + 0x130, currentIndex) || currentIndex != index) return;
+    const auto after = stationLabel(widget);
+    if (after != StationLabel::Other && before == StationLabel::Other) observeLabel(after, index);
+    if (after == StationLabel::StockWktt) applyText(widget, spotifyLabel);
+    if (before != StationLabel::Other || after != StationLabel::Other)
+        reportOnce(1, "[SpotifyMetadataPreview] Native Spotify Radio label observed.");
+    const bool matched = before != StationLabel::Other || after != StationLabel::Other;
+    if (((matched && mayTraceMatched) || (!matched && mayTraceRejected)) &&
+        traceAllowed(matched ? TracePoint::LabelMatched : TracePoint::LabelRejected, sequence)) {
+        char afterText[81]{}, line[340]{};
+        describeLabel(widget, afterText);
+        std::snprintf(line, sizeof(line),
+            "[SpotifyMetadataDiag] Selector label seq=%ld widget=%08x slot=%u matched=%d expected=<Spotify Radio | WKTT aliases> before=<%s> after=<%s>.",
+            sequence, name, index, matched, beforeText, afterText);
+        logLine(line);
     }
-    if (name == mediaTitle || !spotifyBatch || GetTickCount64() - labelTime > 100) return;
-
-    // The original binding can also run after a layout pass and replace the text.
-    // Pin one pair for the title and artist notifications in this binding batch.
-    const auto distance = index > batchLabelIndex ? index - batchLabelIndex : batchLabelIndex - index;
-    if (distance > nearbyWheelSlots) return;
-    const bool isTitle = name == songTitle;
-    if (isTitle) {
-        uint32_t style = 0;
-        if (!read(widget + 0x12c, style)) return;
-        offInBatch = style == radioOffStyle;
-    }
-    const auto* bridge = desktop.load(std::memory_order_acquire);
-    if (key != textProperty || offInBatch || !bridge || bridge->pauseStatus == 2 ||
-        receiverOff.load(std::memory_order_relaxed)) return;
-    if (!fallbackTrack.sequence) {
-        const auto* pair = metadata.latest(bridge);
-        if (!pair) return;
-        fallbackTrack = *pair;
-    }
-    const char* value = isTitle ? fallbackTrack.title : fallbackTrack.artist;
-    applyText(widget, value);
 }
 
 bool install(uintptr_t base) {

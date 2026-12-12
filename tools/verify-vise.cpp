@@ -29,9 +29,13 @@ vise_status_t VISE_CALL resolve(void*, vise_str_view_t, uint64_t*) { return VISE
 
 int main() {
     const AudioSource alternate{AudioSource::Mode::External, LR"(C:\Players\VLC\vlc.exe)"};
+    const AudioSource ytm{AudioSource::Mode::YTMusicDesktop, {}};
     if (!alternate.matches(LR"(c:\players\vlc\vlc.exe)") ||
         alternate.matches(LR"(C:\Downloads\vlc.exe)") ||
         alternate.matches(LR"(C:\Players\Discord.exe)") ||
+        !ytm.matches(LR"(C:\Program Files\YTMDesktop\youtube-music-desktop-app.exe)") ||
+        ytm.matches(LR"(C:\Program Files\Browser\chrome.exe)") ||
+        std::wcscmp(ytm.processName(), L"youtube-music-desktop-app.exe") ||
         AudioSource{}.matches(LR"(C:\Players\chrome.exe)")) return 12;
     const HANDLE first = claimRadioProcess();
     if (!first || claimRadioProcess()) return 10;

@@ -89,6 +89,7 @@ bool matches(uintptr_t address, const uint8_t (&wanted)[N]) {
 }
 
 #include "MetadataPreview.h"
+#include "NativeMetadata.h"
 
 bool supported(uintptr_t base) {
     constexpr uint8_t count[]{0x48,0x8b,0x05,0x61,0x4a,0xf5,0x05,0x8b,0x80,0x64,0x09,0,0,0xc3};
@@ -413,9 +414,34 @@ void trial() {
     std::snprintf(message, sizeof(message), "[RadioTrial] Replaced WKTT at runtime (0x%08x), index %u, native unlocked=%u.",
                   spotifyKey, spotifyIndex, call(countNative));
     logLine(message);
+    const auto settingsFile = moduleDirectory(radioModule) + L"SpotifyRadio.ini";
+    wchar_t metadataBackend[48]{};
+    GetPrivateProfileStringW(L"Compatibility", L"MetadataBackend", L"LayoutRefresh",
+        metadataBackend, static_cast<DWORD>(std::size(metadataBackend)), settingsFile.c_str());
+    const bool useNativeMetadata = _wcsicmp(metadataBackend, L"NativeQuery") == 0;
+    if (!useNativeMetadata && _wcsicmp(metadataBackend, L"LayoutRefresh") != 0) {
+        logLine("[SpotifyMetadata] Unknown MetadataBackend value; using LayoutRefresh.");
+    }
+    const bool metadataStaticAbiValid = !useNativeMetadata || metadata_native::validateStaticAbi(base);
+    if (useNativeMetadata && !metadataStaticAbiValid) {
+        logLine("[SpotifyMetadataNative] Static executable signature/ABI check failed; metadata hooks will not be installed.");
+    }
+    metadata_preview::setNativeBackend(useNativeMetadata);
     bool selectorUiAvailable = false;
+    bool nativeBackendActive = false;
     if (!metadata_preview::install(base)) {
         logLine("[SpotifyMetadataPreview] Native UI verification failed.");
+    } else if (useNativeMetadata) {
+        if (metadataStaticAbiValid && metadata_native::start(base)) {
+            nativeBackendActive = true;
+            logLine("[SpotifyMetadataNative] Waiting for a runtime-validated text object before enabling title/artist queries.");
+        } else {
+            metadata_preview::setNativeBackend(false);
+            selectorUiAvailable = metadata_preview::installUiPass(base);
+            logLine(selectorUiAvailable
+                ? "[SpotifyMetadataNative] Native setup was unavailable; LayoutRefresh fallback enabled."
+                : "[SpotifyMetadataNative] Native setup and LayoutRefresh fallback are unavailable.");
+        }
     } else if (!(selectorUiAvailable = metadata_preview::installUiPass(base))) {
         logLine("[SpotifyMetadataPreview] Live refresh unavailable on this executable.");
     }
@@ -423,7 +449,6 @@ void trial() {
     metadata_preview::desktop.store(bridge, std::memory_order_release);
     if (!bridge) logLine("[RadioTrial] Spotify desktop audio is unavailable.");
     const auto notifications = NotificationSettings::load();
-    const auto settingsFile = moduleDirectory(radioModule) + L"SpotifyRadio.ini";
     const bool entryDiagnostics = GetPrivateProfileIntW(L"Diagnostics", L"RadioEntry", 0, settingsFile.c_str()) == 1;
     const bool controlsEnabled = GetPrivateProfileIntW(L"Controls", L"Enabled", 1, settingsFile.c_str()) == 1;
 #ifdef SPOTIFY_VISE
@@ -443,19 +468,57 @@ void trial() {
     bool wasSeated = false;
     uint32_t lastStationIndex = noStation;
     std::array<int64_t, 11> previousEntryState{};
+    LONG observedBridgeSequence = 0;
+    ULONGLONG observedSelectorLabelAt = 0;
+    ULONGLONG nativeFallbackDeadline = 0;
     while (!radioStopping.load()) {
+        ULONGLONG now = GetTickCount64();
+        if (nativeBackendActive && metadataStaticAbiValid) {
+            metadata_native::tick();
+            selectorUiAvailable = metadata_native::ready();
+        }
         const uint32_t index = call(indexNative);
         const bool selected = index == spotifyIndex && selectedName(index) == spotifyKey;
+        if (nativeBackendActive && bridge) {
+            if (selected && !wasSelected) nativeFallbackDeadline = now + 400;
+            const LONG sequence = InterlockedCompareExchange(const_cast<volatile LONG*>(&bridge->sequence), 0, 0);
+            if (sequence && !(sequence & 1) && sequence != observedBridgeSequence) {
+                observedBridgeSequence = sequence;
+                if (selected) nativeFallbackDeadline = now + 400;
+            }
+            const auto selectorLabelAt = metadata_preview::selectorLabelAt.load(std::memory_order_acquire);
+            if (selectorLabelAt != observedSelectorLabelAt) {
+                observedSelectorLabelAt = selectorLabelAt;
+                if (selected && selectorLabelAt) nativeFallbackDeadline = now + 400;
+            }
+            if (metadata_native::pairResolvedFor(sequence)) {
+                nativeFallbackDeadline = 0;
+            } else if (selected && nativeFallbackDeadline && now >= nativeFallbackDeadline) {
+                metadata_native::disableOverride();
+                metadata_preview::setNativeBackend(false);
+                selectorUiAvailable = metadata_preview::installUiPass(base);
+                nativeBackendActive = false;
+                nativeFallbackDeadline = 0;
+                logLine(selectorUiAvailable
+                    ? "[SpotifyMetadataNative] Current title/artist labels were not resolved; native substitution disabled and LayoutRefresh fallback enabled."
+                    : "[SpotifyMetadataNative] Current title/artist labels were not resolved and LayoutRefresh could not be installed.");
+            }
+        }
         const bool seated = isSeated();
         bool receiverOff = false;
         bool powerSuppressed = false;
+        vehicle_position::Entity nativeTarget{};
         EntryRadioSample sample;
         const bool retuning = (call(retuningNative) & 0xff) != 0;
         const auto gain = emitter.update(seated, selected, retuning, radioRange, receiverOff,
             [&](const auto& vehicle, bool& off) {
-                return spotifyReceiverOn(base, vehicle, off, seated, canCheckVehiclePower, canReadEngineAudio,
-                    powerSuppressed, sample);
+                const bool isSpotifyReceiver = spotifyReceiverOn(base, vehicle, off, seated,
+                    canCheckVehiclePower, canReadEngineAudio, powerSuppressed, sample);
+                if (isSpotifyReceiver && selected) nativeTarget = vehicle;
+                return isSpotifyReceiver;
             }, readCamera);
+        if (nativeBackendActive && metadataStaticAbiValid)
+            metadata_native::setTargetEntity(nativeTarget.a, nativeTarget.b);
         if (powerSuppressed && !lastPowerSuppressed) {
             logLine(seated ? "[RadioSpatial] Stock vehicle radio predicate blocked cabin playback."
                            : "[RadioSpatial] Stock vehicle radio predicate blocked exterior playback.");
@@ -501,11 +564,15 @@ void trial() {
             gameplay && selectorUiAvailable;
         metadata_preview::watchSelector.store(watchSelector, std::memory_order_relaxed);
         if (!watchSelector) metadata_preview::selectorLayoutAt.store(0, std::memory_order_relaxed);
-        const bool selector = watchSelector && metadata_preview::selectorRecent(
-            metadata_preview::selectorLayoutAt.load(std::memory_order_relaxed), GetTickCount64());
+        now = GetTickCount64();
+        const bool selector = watchSelector && (nativeBackendActive
+            ? metadata_native::selectorRecent(now, metadata_preview::selectorLifetimeMs)
+            : metadata_preview::selectorRecent(
+                metadata_preview::selectorLayoutAt.load(std::memory_order_relaxed), now));
         publishSpatial(*spatial, gain, seated, dialogue, cinematic, receiverOff, selected, selector, retainCabin);
         if (bridge) {
             metadata_preview::diagnosticSelected.store(selected, std::memory_order_relaxed);
+            metadata_preview::queueTrackChange(*bridge, selected && seated && !receiverOff);
             const bool active = gain.left > 0 || gain.right > 0;
             InterlockedExchange(&bridge->active, active ? 1 : 0);
             InterlockedExchange(&bridge->selected, selected ? 1 : 0);

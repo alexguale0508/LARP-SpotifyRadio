@@ -30,7 +30,17 @@ struct SpatialSettings {
         settings.exterior = value(L"ExteriorVolume", settings.exterior, 0, 2);
         settings.range = value(L"MaxDistance", settings.range, 3, 150);
         settings.cutoff = value(L"ExteriorCutoffHz", settings.cutoff, 300, 20000);
-        settings.radioVolume = value(L"RadioVolume", settings.radioVolume, 0, 1);
+        wchar_t source[48]{};
+        GetPrivateProfileStringW(L"Source", L"Mode", L"app", source, ARRAYSIZE(source), file.c_str());
+        if (!_wcsicmp(source, L"ytmdesktop")) {
+            wchar_t raw[64]{};
+            GetPrivateProfileStringW(L"YTMDesktop", L"MasterVolume", L"100", raw, ARRAYSIZE(raw), file.c_str());
+            wchar_t* end = nullptr;
+            const float parsed = std::wcstof(raw, &end);
+            if (end != raw && std::isfinite(parsed)) settings.radioVolume = std::clamp(parsed / 100.0f, 0.0f, 2.0f);
+        } else {
+            settings.radioVolume = value(L"RadioVolume", settings.radioVolume, 0, 1);
+        }
         settings.dialogue = value(L"DialogueVolume", settings.dialogue, 0, 1);
         settings.cinematic = value(L"CinematicVolume", settings.cinematic, 0, 1);
         settings.targetRms = value(L"TargetRms", settings.targetRms, 0, 0.25f);

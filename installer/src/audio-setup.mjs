@@ -25,9 +25,9 @@ function tail(file) {
 
 export function diagnosticReport({snapshot, spatial, metadata, viceHook, loader, installed, viceHookPresent}) {
     const matches = (text, pattern) => [...text.matchAll(pattern)].length;
-    const route = /^Route spotify=([01]) devices=([0-9]{1,4}) alternatives=([0-9]{1,4}) spotifyOnSink=([01]) otherSpotify=([01])$/m.exec(snapshot);
+    const route = /^Route (?:spotify|source)=([0-9]) devices=([0-9]{1,4}) alternatives=([0-9]{1,4}) (?:spotifyOnSink|sourceOnSink)=([01]) (?:otherSpotify|otherSource)=([01])$/m.exec(snapshot);
     const check = /^AudioCheck status=([0-9]{1,3}) hr=([0-9a-f]{8}) played=([0-9]{1,16})$/mi.exec(snapshot);
-    const playback = [...spatial.matchAll(/^Spotify WASAPI -> XAudio2: hr=([0-9a-f]{8}) capture=([0-9]{1,12}) output=([0-9]{1,12})(?= |\r?$)/gmi)].at(-1);
+    const playback = [...spatial.matchAll(/^(?:Spotify|YTMDesktop|external player) WASAPI -> XAudio2: hr=([0-9a-f]{8}) capture=([0-9]{1,12}) output=([0-9]{1,12})(?= |\r?$)/gmi)].at(-1);
     const loaderErrors = [...loader.matchAll(/SpotifyRadioTrial[^\r\n]{0,100}(?:Windows error|code[=: ]+)\s*([0-9]{1,5})(?![0-9])/gi)]
         .slice(-12).map(result => Number(result[1]));
     return {
@@ -38,12 +38,12 @@ export function diagnosticReport({snapshot, spatial, metadata, viceHook, loader,
         audio: {
             scanStatus: check ? Number(check[1]) : null,
             scanHresult: check ? check[2] : null,
-            spotifyRunning: route ? route[1] === '1' : null,
+            selectedSourceDetected: route ? route[1] === '1' : null,
             outputDevices: route ? Number(route[2]) : null,
             alternativeDevices: route ? Number(route[3]) : null,
-            spotifyOnConfirmedOutput: route ? route[4] === '1' : null,
-            spotifyOnOtherOutput: route ? route[5] === '1' : null,
-            runtimeActive: spatial.includes('Spatial Spotify active: verified alternate source'),
+            selectedSourceOnConfirmedOutput: route ? route[4] === '1' : null,
+            selectedSourceOnOtherOutput: route ? route[5] === '1' : null,
+            runtimeActive: /Spatial (?:Spotify|YTMDesktop|external player) active: verified alternate source/.test(spatial),
             runtimeUnverifiedOutput: spatial.includes('no verified silent output'),
             runtimeWaitingForSpotify: spatial.includes('Waiting for an exclusive Spotify session'),
             routeAbortCount: matches(spatial, /\[diag\] route_abort /g),

@@ -1,7 +1,9 @@
 param(
     [string]$StableSource = "$PSScriptRoot/..",
     [string]$Node = (Get-Command node.exe).Source,
-    [string]$TestTempRoot = $PSScriptRoot
+    [string]$TestTempRoot = $PSScriptRoot,
+    [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._-]*\.exe$')]
+    [string]$OutputName = 'SpotifyRadioSetup.exe'
 )
 $ErrorActionPreference = 'Stop'
 $record = (Get-Content -LiteralPath "$PSScriptRoot/third-party/Node-runtime.txt" -Raw).Trim() -split ' '
@@ -34,7 +36,7 @@ Copy-Item -LiteralPath "$sourceRoot/src/vise-sdk/LICENSE" -Destination "$payload
 $zip = "$build/payload.zip"
 Compress-Archive -Path "$payload/*" -DestinationPath $zip
 $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-$exe = [IO.Path]::Combine($PSScriptRoot, 'dist', 'SpotifyRadioSetup.exe')
+$exe = [IO.Path]::Combine($PSScriptRoot, 'dist', $OutputName)
 $zip = (Resolve-Path -LiteralPath $zip).Path
 $source = (Resolve-Path -LiteralPath "$PSScriptRoot/src/Setup.cs").Path
 $manifest = (Resolve-Path -LiteralPath "$PSScriptRoot/src/Setup.manifest").Path

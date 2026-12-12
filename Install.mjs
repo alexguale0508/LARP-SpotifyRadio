@@ -15,6 +15,7 @@ const plugin = 'zSpotifyRadioTrial.dll';
 const helpers = ['SpotifySpatialAudio.exe', 'SpotifyRadioMetadata.exe'];
 const visePlugin = 'SpotifyRadioVise.asi';
 const config = 'SpotifyRadio.ini';
+const legacyYtmFiles = ['zYTMusicRadioTrial.dll', 'YTMusicSpatialAudio.exe', 'YTMusicRadioMetadata.exe', 'YTMusicRadio.ini'];
 const iniBackupPrefix = 'Destination INI backup: ';
 const logs = ['SpotifyRadioDesktop.log', 'SpotifySpatialAudio.log'];
 const resources = [
@@ -151,8 +152,10 @@ export function installationLayout(argument) {
     const installedMods = manifest?.modsFolder === undefined ? mods : path.resolve(root, manifest.modsFolder);
     assert(options.allowed.some(folder => key(folder) === key(installedMods)), 'Unsupported mods folder in the installation manifest.');
     const pending = exists(pendingFile(root)) ? readJson(pendingFile(root)).game : '';
+    const legacyYtm = [...new Set(options.allowed.flatMap(folder => legacyYtmFiles
+        .filter(name => exists(path.join(folder, name))).map(name => path.join(folder, name))))];
     return {root, options, mods: installedMods, journal, manifest, loader, available,
-        viceHook: options.loaders.vicehook.available, vise: options.loaders.vise.available, pending};
+        viceHook: options.loaders.vicehook.available, vise: options.loaders.vise.available, pending, legacyYtm};
 }
 
 function selectLoader(layout, requested) {
@@ -276,6 +279,9 @@ export async function runSetup(action, layout, game, {
 } = {}) {
     const {root, mods, journal, manifest} = layout;
     const loader = action === 'uninstall' ? layout.loader : selectLoader(layout, requestedLoader);
+    if (action !== 'uninstall' && layout.legacyYtm?.length)
+        throw new Error('A standalone YTMDesktop Spotify Radio variant is present: ' + layout.legacyYtm.join(', ') +
+            '. Close the runner and remove that variant with its original installer before installing the unified edition.');
     const destination = layout.options.loaders[loader];
     const sameLoader = Boolean(manifest && loader === layout.loader);
     const targetMods = action === 'uninstall' || sameLoader ? mods : destination.mods;
@@ -507,7 +513,7 @@ function existingMusicFolder(folder) {
 export async function configureSource(layout, mode, folder, beforeCommit = () => requireStopped(layout.root)) {
     assert(!layout.pending, 'Recover the previous setup operation first.');
     assert(layout.manifest, 'Install Spotify Radio first.');
-    assert(mode === 'app' || mode === 'folder', 'Choose Spotify or local music.');
+    assert(mode === 'app' || mode === 'folder' || mode === 'ytmdesktop', 'Choose Spotify, local music or YTMDesktop.');
     assert(folder == null || mode === 'folder', 'A music folder can only be selected in local music mode.');
     verifyLayout(layout);
     const ini = path.join(layout.mods, config);
@@ -548,28 +554,72 @@ export async function configureMusicFolder(layout, folder, beforeCommit) {
     return configureSource(layout, 'folder', folder, beforeCommit);
 }
 
+export async function configureYtmPreferences(layout, autoplay, popups, beforeCommit = () => requireStopped(layout.root), masterVolume = null) {
+    assert(!layout.pending, 'Recover the previous setup operation first.');
+    assert(layout.manifest, 'Install Spotify Radio first.');
+    verifyLayout(layout);
+    const ini = path.join(layout.mods, config);
+    const settings = readSourceSettings(ini);
+    const {original, lines, eol} = settings;
+    const values = {AutoPlayOnTune: autoplay ? '1' : '0', Popups: popups ? '1' : '0'};
+    if (masterVolume != null) {
+        assert(Number.isInteger(masterVolume) && masterVolume >= 0 && masterVolume <= 200, 'YTMDesktop master volume must be between 0 and 200 percent.');
+        values.MasterVolume = String(masterVolume);
+    }
+    const start = lines.findIndex(line => /^\s*\[YTMDesktop\]\s*$/i.test(line));
+    if (start < 0) {
+        lines.push('', '[YTMDesktop]', ...Object.entries(values).map(([key, value]) => `${key}=${value}`));
+    } else {
+        let end = start + 1;
+        while (end < lines.length && !/^\s*\[/.test(lines[end])) ++end;
+        for (const [key, value] of Object.entries(values)) {
+            const index = lines.findIndex((line, i) => i > start && i < end && new RegExp(`^\\s*${key}\\s*=`, 'i').test(line));
+            if (index >= 0) lines[index] = lines[index].replace(/^(\s*[^=]*=\s*).*$/, `$1${value}`);
+            else lines.splice(end++, 0, `${key}=${value}`);
+        }
+    }
+    const transaction = new SetupTransaction(layout.root, null);
+    const stage = transaction.stage(ini);
+    const updated = Buffer.from('\uFEFF' + lines.join(eol), 'utf16le');
+    transaction.move(ini, transaction.hold(ini), hashText(original));
+    transaction.move(stage, ini, hashText(updated));
+    await transaction.execute(() => fs.writeFileSync(stage, updated, {flag: 'wx'}), () => {
+        beforeCommit();
+        assert(fs.readFileSync(ini).equals(original), 'SpotifyRadio.ini changed while saving YTMDesktop preferences.');
+    });
+}
+
 async function main() {
     const args = process.argv.slice(2);
     const [action, argument = '.', gameArg] = args.filter(arg => !arg.startsWith('--loader='));
     const requestedLoader = args.find(arg => arg.startsWith('--loader='))?.slice('--loader='.length);
-    assert(['install', 'update', 'uninstall', 'status', 'recover', 'audio', 'verify-audio', 'scan-audio', 'diagnose', 'folder', 'source'].includes(action),
+        assert(['install', 'update', 'uninstall', 'status', 'recover', 'audio', 'verify-audio', 'scan-audio', 'diagnose', 'folder', 'source', 'ytm-options'].includes(action),
         'Usage: node Install.mjs install|update|uninstall|recover|status|audio|folder|source <runner folder> [folder or source mode] [--loader=auto|vicehook|vise]');
     const layout = installationLayout(argument);
     const {root, mods, journal, manifest, loader, viceHook, vise, pending} = layout;
     if (action === 'status') {
-        let sourceMode = 'app', musicFolder = null;
+        let sourceMode = 'app', musicFolder = null, ytmAutoplay = false, ytmPopups = false, ytmMasterVolume = 100;
         const ini = path.join(mods, config);
         if (manifest && exists(ini)) {
             try {
                 const settings = readSourceSettings(ini);
                 sourceMode = settings.mode;
                 musicFolder = existingMusicFolder(settings.folder);
+                const section = settings.lines.findIndex(line => /^\s*\[YTMDesktop\]\s*$/i.test(line));
+                const end = section < 0 ? section : settings.lines.findIndex((line, i) => i > section && /^\s*\[/.test(line));
+                const values = section < 0 ? [] : settings.lines.slice(section + 1, end < 0 ? undefined : end);
+                const enabled = key => values.some(line => new RegExp(`^\\s*${key}\\s*=\\s*1\\s*(?:;.*)?$`, 'i').test(line));
+                ytmAutoplay = enabled('AutoPlayOnTune');
+                ytmPopups = enabled('Popups');
+                const master = values.find(line => /^\s*MasterVolume\s*=/i.test(line))?.replace(/^[^=]*=/, '').trim();
+                const parsedMaster = Number(master);
+                if (Number.isInteger(parsedMaster) && parsedMaster >= 0 && parsedMaster <= 200) ytmMasterVolume = parsedMaster;
             } catch { sourceMode = null; }
         }
-        console.log(JSON.stringify({root, mods, loader, viceHook, vise, installed: Boolean(manifest),
+        console.log(JSON.stringify({root, mods, loader, viceHook, vise, installed: Boolean(manifest), legacyYtm: layout.legacyYtm,
             loaders: layout.options.loaders, installedLoaderAvailable: Boolean(manifest && loaderAvailableAt(layout, loader, mods)),
             game: pending || manifest?.game || readGamePath(root),
-            sourceMode, musicFolder,
+            sourceMode, musicFolder, ytmAutoplay, ytmPopups, ytmMasterVolume,
             pending: Boolean(pending || exists(path.join(root, 'SpotifyRadio-transaction.json')))}));
         return;
     }
@@ -601,6 +651,16 @@ async function main() {
         if (action === 'source') {
             const selected = await configureSource(current, gameArg);
             console.log(selected ?? 'Spotify desktop selected.');
+            return;
+        }
+        if (action === 'ytm-options') {
+            assert(current.manifest, 'Install Spotify Radio first.');
+            const values = String(gameArg || '').split(',');
+            assert(values.length === 3 && values.slice(0,2).every(value => value === '0' || value === '1') &&
+                /^\d{1,3}$/.test(values[2]) && Number(values[2]) <= 200, 'Invalid YTMDesktop preference values.');
+            assert(current.sourceMode === 'ytmdesktop', 'Select YTMDesktop before changing its preferences.');
+            await configureYtmPreferences(current, values[0] === '1', values[1] === '1', undefined, Number(values[2]));
+            console.log('YTMDesktop preferences saved.');
             return;
         }
         const target = current.pending || current.manifest?.game || gameArg || readGamePath(root);

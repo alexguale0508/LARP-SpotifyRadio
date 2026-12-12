@@ -65,7 +65,12 @@ struct NotificationSettings {
         };
         const bool legacy = read(L"ShowInGameNotifications", 0);
         const bool card = GetPrivateProfileIntW(L"Card", L"Enabled", 0, file.c_str()) == 1;
-        return {read(L"StationNotifications", legacy), !card && read(L"TrackNotifications", legacy), read(L"MediaNotices", 0)};
+        wchar_t mode[32]{};
+        GetPrivateProfileStringW(L"Source", L"Mode", L"app", mode, ARRAYSIZE(mode), file.c_str());
+        const bool ytmPopups = !_wcsicmp(mode, L"ytmdesktop") &&
+            GetPrivateProfileIntW(L"YTMDesktop", L"Popups", 0, file.c_str()) == 1;
+        const bool track = !card && (ytmPopups || read(L"TrackNotifications", legacy));
+        return {read(L"StationNotifications", legacy), track, read(L"MediaNotices", 0)};
     }
 };
 

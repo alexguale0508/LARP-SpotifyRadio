@@ -34,14 +34,16 @@ std::string nameOf(IMMDevice& device) {
     return text;
 }
 
-bool spotifyRunning() {
+bool selectedSourceRunning(const AudioSource& source) {
+    std::wstring expected = source.mode == AudioSource::Mode::External ?
+        source.executable.substr(source.executable.find_last_of(L"\\/") + 1) : source.processName();
     const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return false;
     PROCESSENTRY32W entry{};
     entry.dwSize = sizeof(entry);
     bool found = false;
     for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
-        if (_wcsicmp(entry.szExeFile, L"Spotify.exe") == 0) { found = true; break; }
+        if (_wcsicmp(entry.szExeFile, expected.c_str()) == 0) { found = true; break; }
     }
     CloseHandle(snapshot);
     return found;
@@ -52,10 +54,10 @@ int report(unsigned code, HRESULT hr = S_OK, UINT64 played = 0) {
     return static_cast<int>(code);
 }
 
-int routeStatus(const AudioRouting::Endpoints& route) {
+int routeStatus(const AudioRouting::Endpoints& route, const AudioSource& source) {
     if (route.output.empty()) return 20;
     if (!route.sessionsComplete) return 21;
-    if (!route.targetProcess && !route.otherProcess) return spotifyRunning() ? 23 : 22;
+    if (!route.targetProcess && !route.otherProcess) return selectedSourceRunning(source) ? 23 : 22;
     if (route.targetProcess && !route.otherProcess) return 0;
     return route.observedAlternative.empty() ? 24 : 25;
 }
@@ -84,19 +86,19 @@ int inventory(IMMDeviceEnumerator& devices, const AudioRouting::Endpoints& route
         const char* role = windows ? "main" : output ? "output" : alternate ? "alternate" : "reserved";
         alternatives += alternate ? 1u : 0u;
         HRESULT sessionStatus = S_OK;
-        const auto session = spotifySession(device.Get(), sessionStatus, source);
+        const auto session = desktopSession(device.Get(), sessionStatus, source);
         std::printf("Device\t%s\t%d\t%s\n", role,
             session != 0 && session != 0xffffffff && SUCCEEDED(sessionStatus), nameOf(*device.Get()).c_str());
     }
-    std::printf("Route spotify=%d devices=%u alternatives=%u spotifyOnSink=%d otherSpotify=%d\n",
-        spotifyRunning(), count, alternatives, !!route.targetProcess, !!route.otherProcess);
-    const auto routeCode = routeStatus(route);
+    std::printf("Route source=%d devices=%u alternatives=%u sourceOnSink=%d otherSource=%d\n",
+        selectedSourceRunning(source), count, alternatives, !!route.targetProcess, !!route.otherProcess);
+    const auto routeCode = routeStatus(route, source);
     report(!alternatives && (routeCode == 24 || routeCode == 25 || routeCode == 0) ? 28 : routeCode, route.scanError);
     return 0; // Inventory also succeeds when the user has not configured audio.
 }
 
 int preview(IMMDeviceEnumerator& devices, AudioRouting& routing, const AudioRouting::Endpoints& route) {
-    if (const int code = routeStatus(route)) return report(code, route.scanError);
+    if (const int code = routeStatus(route, routing.source())) return report(code, route.scanError);
     ComPtr<IAudioClient> capture;
     ComPtr<IAudioCaptureClient> reader;
     HRESULT hr = openProcessCapture(route.targetProcess, capture);
@@ -196,7 +198,7 @@ int wmain(int argc, wchar_t** argv) {
             if (action == L"--inventory") result = setup_audio::inventory(*devices.Get(), route, routing.source());
             else if (action == L"--confirm") {
                 const bool confirmed = routing.confirmAssignedRoute(*devices.Get(), argv[2]);
-                const auto code = setup_audio::routeStatus(route);
+                const auto code = setup_audio::routeStatus(route, routing.source());
                 result = setup_audio::report(confirmed ? 0 : code == 22 || code == 23 || code == 24 ? code : 26,
                                              route.scanError);
             } else result = setup_audio::preview(*devices.Get(), routing, route);

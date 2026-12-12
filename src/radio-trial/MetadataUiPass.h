@@ -1,112 +1,352 @@
-// Resolve the registry slots on every applicable layout. Widget addresses belong
-// to the current layout only and can change when the wheel is rebuilt.
+// Adapted from the layout-pass refresh design in SardineCat's PR #5.
+// Track data is copied from the asynchronous desktop bridge; this hook never
+// performs WinRT calls or waits for the player.
 constexpr uintptr_t passRva = 0x530d5e0;
 using LayoutPass = void (*)(uintptr_t);
 LayoutPass originalPass = nullptr;
+std::atomic<LONG> pendingSequence{0};
+std::atomic<unsigned> refreshEpoch{0};
+std::atomic<bool> menuRebound{false};
+std::atomic<uint32_t> previewSlot{UINT32_MAX};
+std::atomic<ULONGLONG> layoutEntryAt{0};
 
-uintptr_t liveText(uintptr_t registry, uint32_t count, uint32_t index, uint32_t expectedName) {
+void observeLabel(StationLabel label, uint32_t index) {
+    const bool identified = label != StationLabel::Other && index != UINT32_MAX;
+    previewSlot.store(identified ? index : UINT32_MAX, std::memory_order_release);
+    selectorLabelAt.store(identified ? GetTickCount64() : 0, std::memory_order_release);
+    if (identified) menuRebound.store(true, std::memory_order_release);
+}
+
+void queueTrackChange(const DesktopBridge& bridge, bool enabled) {
+    static LONG lastSequence = 0;
+    static bool wasEnabled = false;
+    static ULONGLONG nextCheck = 0;
+    const bool entering = enabled && !wasEnabled;
+    wasEnabled = enabled;
+    if (!enabled) {
+        pendingSequence.store(0, std::memory_order_release);
+        nextCheck = 0;
+    }
+    const LONG sequence = InterlockedCompareExchange(const_cast<volatile LONG*>(&bridge.sequence), 0, 0);
+    if (!sequence || (sequence & 1)) return;
+    const auto now = GetTickCount64();
+    const bool rebound = menuRebound.exchange(false, std::memory_order_acq_rel);
+    const bool queued = enabled && (entering || sequence != lastSequence || rebound || now >= nextCheck);
+    if (queued) {
+        nextCheck = now + 500;
+        pendingSequence.store(sequence, std::memory_order_release);
+        refreshEpoch.fetch_add(1, std::memory_order_release);
+    }
+    if (sequence != lastSequence || entering) {
+        if (traceAllowed(TracePoint::Queue, sequence)) {
+            char message[160]{};
+            std::snprintf(message, sizeof(message),
+                "[SpotifyMetadataDiag] Bridge seq=%ld titleBytes=%u artistBytes=%u enabled=%d queued=%d.",
+                sequence, bridge.titleSize, bridge.artistSize, enabled, queued);
+            logLine(message);
+        }
+    }
+    const auto labelAt = selectorLabelAt.load(std::memory_order_acquire);
+    if (enabled && labelAt && labelAt <= now && now - labelAt >= 750 &&
+        layoutEntryAt.load(std::memory_order_relaxed) < labelAt &&
+        traceAllowed(TracePoint::NoLayoutAfterLabel, sequence)) {
+        char message[120]{};
+        std::snprintf(message, sizeof(message),
+            "[SpotifyMetadataDiag] No layout callback within 750 ms of selector label, seq=%ld.", sequence);
+        logLine(message);
+    }
+    lastSequence = sequence;
+}
+
+struct LiveRegistry {
+    uintptr_t slots = 0;
+    uint32_t count = 0;
+};
+
+bool readRegistry(uintptr_t context, LiveRegistry& result) {
+    return context && read(context + 0x12e4, result.count) &&
+        read(context + 0x12e8, result.slots) && result.slots && result.count;
+}
+
+uintptr_t liveText(LiveRegistry registry, uint32_t index, uint32_t expectedName) {
     uintptr_t widget = 0;
-    uint32_t name = 0, actualIndex = 0;
-    if (index >= count || !read(registry + index * sizeof(uintptr_t), widget) ||
+    uint32_t actualIndex = 0, name = 0;
+    const size_t offset = static_cast<size_t>(index) * sizeof(uintptr_t);
+    if (!registry.slots || index >= registry.count || offset > UINTPTR_MAX - registry.slots ||
+        !read(registry.slots + offset, widget) ||
         !radioTextName(widget, name) || name != expectedName ||
         !read(widget + 0x130, actualIndex) || actualIndex != index) return 0;
     return widget;
 }
 
-struct SelectorText {
-    uintptr_t title = 0, artist = 0;
+struct LiveField {
+    uintptr_t widget = 0;
+    uint32_t index = UINT32_MAX;
+    const char* status = "missing";
 };
 
-SelectorText selectorText(uintptr_t context, bool discover = true) {
-    uint32_t count = 0;
-    uintptr_t registry = 0;
-    if (!read(context + 0x12e4, count) || !read(context + 0x12e8, registry) || !registry) return {};
-
-    const auto labelIndex = mediaIndex.load(std::memory_order_relaxed);
-    const auto label = liveText(registry, count, labelIndex, mediaTitle);
-    if (!label || !rawEquals(label, spotifyLabel, true)) return {};
-
-    auto title = liveText(registry, count, titleIndex.load(std::memory_order_relaxed), songTitle);
-    auto artist = liveText(registry, count, artistIndex.load(std::memory_order_relaxed), artistName);
-    if (discover && (!title || !artist)) {
-        // The wheel can create its song widgets before issuing their property notifications.
-        // Look only beside the verified station label and reject an ambiguous match.
-        const auto first = labelIndex > nearbyWheelSlots ? labelIndex - nearbyWheelSlots : 0;
-        const auto end = labelIndex + (std::min)(count - labelIndex, nearbyWheelSlots + 1);
-        uint32_t foundTitle = UINT32_MAX, foundArtist = UINT32_MAX;
-        for (auto slot = first; slot < end; ++slot) {
-            if (const auto titleWidget = liveText(registry, count, slot, songTitle)) {
-                if (foundTitle != UINT32_MAX) return {};
-                foundTitle = slot;
-                title = titleWidget;
-            } else if (const auto artistWidget = liveText(registry, count, slot, artistName)) {
-                if (foundArtist != UINT32_MAX) return {};
-                foundArtist = slot;
-                artist = artistWidget;
-            }
-        }
-        if (foundTitle == UINT32_MAX || foundArtist == UINT32_MAX) return {};
-        titleIndex.store(foundTitle, std::memory_order_relaxed);
-        artistIndex.store(foundArtist, std::memory_order_relaxed);
+LiveField recoverField(LiveRegistry registry, uint32_t name) {
+    // Match PR #5: the bound limits discovery scans, not verified index lookups.
+    if (registry.count > 512) return {0, UINT32_MAX, "scan-limit"};
+    LiveField found{};
+    for (uint32_t i = 0; i < registry.count; ++i) {
+        const auto widget = liveText(registry, i, name);
+        if (!widget) continue;
+        if (found.widget) return {0, UINT32_MAX, "ambiguous"};
+        found = {widget, i, "recovered"};
     }
-    uint32_t style = 0;
-    if (!title || !artist || !read(title + 0x12c, style) || style == radioOffStyle) return {};
-    return {title, artist};
+    return found;
 }
 
-void reconcileTrack(uintptr_t context, SelectorText widgets, const TrackMetadata& track) {
-    const auto title = compareText(widgets.title, track.title);
-    auto artist = compareText(widgets.artist, track.artist);
-    if (title == TextMatch::Unavailable || artist == TextMatch::Unavailable) return;
+LiveField resolveField(LiveRegistry registry, uint32_t index, uint32_t name) {
+    if (const auto widget = liveText(registry, index, name)) return {widget, index, "indexed"};
+    return recoverField(registry, name);
+}
 
-    if (title == TextMatch::Different) {
-        writeText(widgets.title, track.title);
-        // A native setter may rebuild widgets. Validate the pair again before using the artist.
-        const auto live = selectorText(context, false);
-        if (live.title != widgets.title || live.artist != widgets.artist ||
-            !rawEquals(live.title, track.title)) return;
-        artist = compareText(live.artist, track.artist);
-        reportOnce(2, "[SpotifyMetadataPreview] Native title updated.");
+LiveField resolveLabel(LiveRegistry registry) {
+    // A valid indexed label displaying another station is definitive. Do not
+    // substitute an older Spotify label from another slot in the same registry.
+    const auto current = mediaIndex.load(std::memory_order_relaxed);
+    if (const auto label = liveText(registry, current, mediaTitle)) return {label, current, "indexed"};
+    const auto preview = previewSlot.load(std::memory_order_relaxed);
+    if (const auto label = liveText(registry, preview, mediaTitle)) return {label, preview, "preview"};
+    // Avoid scanning unrelated HUD registries on every pass. Recover a moved
+    // label only with another validated radio widget or a fresh label hint.
+    const auto observedAt = selectorLabelAt.load(std::memory_order_relaxed);
+    if (!selectorRecent(observedAt, GetTickCount64()) &&
+        !liveText(registry, titleIndex.load(std::memory_order_relaxed), songTitle) &&
+        !liveText(registry, artistIndex.load(std::memory_order_relaxed), artistName)) return {};
+    return recoverField(registry, mediaTitle);
+}
+
+void traceLayout(TracePoint point, LONG sequence, const char* reason, LiveRegistry registry = {},
+                 LiveField label = {}, LiveField title = {}, LiveField artist = {}) {
+    if (!traceAllowed(point, sequence)) return;
+    char text[81]{}, message[470]{};
+    describeLabel(label.widget, text);
+    std::snprintf(message, sizeof(message),
+        "[SpotifyMetadataDiag] Layout seq=%ld %s slots=%u label[%08x]=%u/%s expected=<Spotify Radio | WKTT aliases> received=<%s> title[%08x]=%u/%s artist[%08x]=%u/%s.",
+        sequence, reason, registry.count, mediaTitle, label.index, label.status, text,
+        songTitle, title.index, title.status, artistName, artist.index, artist.status);
+    logLine(message);
+}
+
+void singleLine(char (&song)[textCapacity], const char* performer) {
+    if (!song[0] || !performer[0] || !std::strcmp(song, performer)) return;
+    constexpr size_t available = textCapacity - 4;
+    size_t titleBytes = std::strlen(song), artistBytes = std::strlen(performer);
+    if (titleBytes + artistBytes > available) {
+        const size_t reserve = artistBytes < available / 3 ? artistBytes : available / 3;
+        if (titleBytes > available - reserve) titleBytes = available - reserve;
+        while (titleBytes && (static_cast<unsigned char>(song[titleBytes]) & 0xc0) == 0x80) --titleBytes;
+        if (artistBytes > available - titleBytes) artistBytes = available - titleBytes;
+        while (artistBytes && (static_cast<unsigned char>(performer[artistBytes]) & 0xc0) == 0x80) --artistBytes;
     }
-    if (artist == TextMatch::Different) {
-        writeText(widgets.artist, track.artist);
-        const auto live = selectorText(context, false);
-        if (live.title != widgets.title || live.artist != widgets.artist ||
-            !rawEquals(live.title, track.title) || !rawEquals(live.artist, track.artist)) return;
-        reportOnce(4, "[SpotifyMetadataPreview] Native artist updated.");
+    std::memcpy(song + titleBytes, " - ", 3);
+    std::memcpy(song + titleBytes + 3, performer, artistBytes);
+    song[titleBytes + 3 + artistBytes] = 0;
+}
+
+struct LayoutCheck {
+    LONG sequence = 0;
+    uint32_t label = UINT32_MAX, title = UINT32_MAX, artist = UINT32_MAX;
+    bool single = false;
+};
+
+bool stillCurrent(uintptr_t context, LiveField label, LiveField field, uint32_t name) {
+    LiveRegistry current{};
+    return readRegistry(context, current) &&
+        stationLabel(liveText(current, label.index, mediaTitle)) != StationLabel::Other &&
+        liveText(current, field.index, name) == field.widget;
+}
+
+int bindChangedField(uintptr_t context, LiveField label, LiveField field, uint32_t name, const char* value) {
+    const auto widget = field.widget;
+    if (!widget) return 0;
+    if (!stillCurrent(context, label, field, name)) return -1;
+    if (settingText || compareText(widget, value) != TextMatch::Different) return 0;
+    settingText = true;
+    refreshingWidget = widget;
+    original(widget, &textProperty);
+    sawRawUpdate = false;
+    int result = -1;
+    if (stillCurrent(context, label, field, name)) {
+        setRaw(widget, value);
+        if (sawRawUpdate) result = 1;
+        else if (stillCurrent(context, label, field, name) && rawEquals(widget, value)) {
+            original(widget, &rawProperty);
+            result = 2;
+        } else result = -2;
     }
-    if (artist != TextMatch::Unavailable) reportTrackApplied(track.sequence);
+    refreshingWidget = 0;
+    settingText = false;
+    return result;
+}
+
+void refreshTrack(uintptr_t context, const DesktopBridge* bridge, LONG sequence, LayoutCheck& check) {
+    if (!bridge || bridge->sequence != sequence) {
+        traceLayout(TracePoint::Metadata, sequence, "bridge changed before layout");
+        return;
+    }
+    LiveRegistry registry{};
+    if (!readRegistry(context, registry)) {
+        traceLayout(TracePoint::Registry, sequence, "registry unavailable", registry);
+        return;
+    }
+    const auto label = resolveLabel(registry);
+    if (stationLabel(label.widget) == StationLabel::Other) {
+        traceLayout(label.widget ? TracePoint::OtherLabel : TracePoint::MissingLabel, sequence,
+            label.widget ? "label rejected" : "label unresolved", registry, label);
+        return;
+    }
+    if (watchSelector.load(std::memory_order_relaxed))
+        selectorLayoutAt.store(GetTickCount64(), std::memory_order_release);
+    const auto title = resolveField(registry, titleIndex.load(std::memory_order_relaxed), songTitle);
+    auto artist = resolveField(registry, artistIndex.load(std::memory_order_relaxed), artistName);
+    if (!title.widget) {
+        traceLayout(TracePoint::MissingTitle, sequence, "title unresolved", registry, label, title, artist);
+        return;
+    }
+    const bool single = !artist.widget && !std::strcmp(artist.status, "missing");
+    if (!artist.widget && !single) {
+        traceLayout(TracePoint::MissingArtist, sequence, "artist lookup inconclusive", registry, label, title, artist);
+        return;
+    }
+    uint32_t style = 0;
+    if (!read(title.widget + 0x12c, style) || style == radioOffStyle) {
+        traceLayout(TracePoint::Style, sequence, style == radioOffStyle ? "radio off style" : "title style unreadable",
+            registry, label, title, artist);
+        return;
+    }
+    const auto* track = metadata.latest(bridge);
+    if (!track || track->sequence != sequence || bridge->sequence != sequence) {
+        traceLayout(TracePoint::Metadata, sequence, "coherent snapshot unavailable", registry, label, title, artist);
+        return;
+    }
+    if (!track->title[0] || receiverOff.load(std::memory_order_relaxed)) {
+        traceLayout(TracePoint::Metadata, sequence, !track->title[0] ? "empty title" : "receiver off during refresh",
+            registry, label, title, artist);
+        return;
+    }
+    char titleValue[textCapacity]{};
+    std::memcpy(titleValue, track->title, textCapacity);
+    if (single) singleLine(titleValue, track->artist);
+    if (compareText(title.widget, titleValue) == TextMatch::Unavailable ||
+        (artist.widget && compareText(artist.widget, track->artist) == TextMatch::Unavailable)) {
+        traceLayout(TracePoint::TextStorage, sequence, "text buffer unreadable", registry, label, title, artist);
+        return;
+    }
+    const int titleResult = bindChangedField(context, label, title, songTitle, titleValue);
+    if (titleResult) {
+        // The native setter can rebuild the wheel. Re-resolve the second field
+        // and let the next layout retry if the identity or field shape changed.
+        if (!stillCurrent(context, label, title, songTitle) || !readRegistry(context, registry)) {
+            traceLayout(TracePoint::WidgetChanged, sequence, "title or label moved during Text/RawText", registry,
+                {}, {0, title.index, "replaced"}, {0, artist.index, artist.status});
+            return;
+        }
+        artist = resolveField(registry, artist.index, artistName);
+        if ((!artist.widget && std::strcmp(artist.status, "missing")) || (artist.widget != 0) == single) {
+            traceLayout(TracePoint::WidgetChanged, sequence, "artist changed during title binding", registry,
+                label, title, artist);
+            return;
+        }
+    }
+    if (bridge->sequence != sequence || receiverOff.load(std::memory_order_relaxed)) {
+        traceLayout(TracePoint::Metadata, sequence, "bridge or receiver changed before artist binding");
+        return;
+    }
+    const int artistResult = artist.widget
+        ? bindChangedField(context, label, artist, artistName, track->artist) : 0;
+    check = {sequence, label.index, title.index, artist.index, single};
+    char detail[100]{};
+    std::snprintf(detail, sizeof(detail), "Text/RawText title=%d artist=%d single=%d", titleResult, artistResult, single);
+    traceLayout(TracePoint::Rebind, sequence, detail, registry, label, title, artist);
 }
 
 void layoutPass(uintptr_t context) {
-    originalPass(context);
-    if (settingText || receiverOff.load(std::memory_order_relaxed)) return;
+    static thread_local bool firstCallback = true;
+    if (firstCallback) {
+        firstCallback = false;
+        reportOnce(32, "[SpotifyMetadataDiag] Native layout callback entered.");
+    }
+    LayoutCheck check{};
     const auto* bridge = desktop.load(std::memory_order_acquire);
-    const auto labelAt = selectorLabelAt.load(std::memory_order_acquire);
-    if (!bridge || bridge->pauseStatus == 2 ||
-        (!labelAt && !diagnosticSelected.load(std::memory_order_relaxed))) return;
-
+    const LONG sequence = bridge ? InterlockedCompareExchange(const_cast<volatile LONG*>(&bridge->sequence), 0, 0) : 0;
     const auto now = GetTickCount64();
-    // Throttle only unsuccessful probes of this layout context. A missing layout
-    // never consumes metadata, and a replacement context can be checked immediately.
-    static thread_local uintptr_t unavailableContext = 0;
-    static thread_local ULONGLONG unavailableLabel = 0, retryAt = 0;
-    if (context == unavailableContext && labelAt == unavailableLabel && now < retryAt) return;
-    const auto widgets = selectorText(context);
-    if (!widgets.title) {
-        unavailableContext = context;
-        unavailableLabel = labelAt;
-        retryAt = now + 100;
+    const auto labelAt = selectorLabelAt.load(std::memory_order_acquire);
+    if (labelAt && layoutEntryAt.load(std::memory_order_relaxed) < labelAt) {
+        layoutEntryAt.store(now, std::memory_order_relaxed);
+        if (selectorRecent(labelAt, now) && traceAllowed(TracePoint::LayoutNearLabel, sequence)) {
+            char line[140]{};
+            std::snprintf(line, sizeof(line), "[SpotifyMetadataDiag] Layout callback after selector label seq=%ld elapsedMs=%llu.",
+                sequence, now - labelAt);
+            logLine(line);
+        }
+    }
+    const bool requested = pendingSequence.load(std::memory_order_acquire) != 0 ||
+        previewSlot.load(std::memory_order_relaxed) != UINT32_MAX;
+    const char* blocked = !bridge ? "no desktop bridge" : !sequence ? "no track published" :
+        (sequence & 1) ? "track publication in progress" : settingText ? "inside Text/RawText" :
+        receiverOff.load(std::memory_order_relaxed) ? "receiver off" : bridge->pauseStatus == 2 ? "game paused" :
+        !requested ? "no queued track or selector label" : nullptr;
+    const bool eligible = !blocked;
+    if (!eligible && !settingText && (requested || diagnosticSelected.load(std::memory_order_relaxed)))
+        traceLayout(TracePoint::Ineligible, sequence, blocked);
+    if (eligible) {
+        struct Attempt { uintptr_t context; unsigned epoch; LONG sequence; ULONGLONG retryAt; };
+        static thread_local Attempt attempts[64]{};
+        const unsigned epoch = refreshEpoch.load(std::memory_order_acquire);
+        const size_t first = ((context >> 4) ^ (context >> 12)) & 63;
+        Attempt* slot = &attempts[first];
+        for (size_t i = 0; i < 8; ++i) {
+            auto& candidate = attempts[(first + i) & 63];
+            if (candidate.context == context || !candidate.context) { slot = &candidate; break; }
+            if (candidate.retryAt < slot->retryAt) slot = &candidate;
+        }
+        if (slot->context != context || slot->epoch != epoch || slot->sequence != sequence || now >= slot->retryAt) {
+            *slot = {context, epoch, sequence, now + 250};
+            refreshTrack(context, bridge, sequence, check);
+        }
+    }
+    originalPass(context);
+    if (!check.sequence) return;
+    if (bridge->sequence != check.sequence) {
+        traceLayout(TracePoint::AfterLayout, check.sequence, "sequence changed in original layout");
         return;
     }
-    if (context == unavailableContext) unavailableContext = 0;
-
-    if (watchSelector.load(std::memory_order_relaxed)) {
-        const auto seen = selectorLayoutAt.load(std::memory_order_relaxed);
-        if ((!seen || now - seen >= 50) && (selectorRecent(seen, now) || selectorRecent(labelAt, now)))
-            selectorLayoutAt.store(now, std::memory_order_relaxed);
+    // Read the current live registry after the game's layout pass. Never retain
+    // a widget pointer across calls to the original layout routine.
+    LiveRegistry registry{};
+    const auto* track = metadata.latest(bridge);
+    if (!track || track->sequence != check.sequence || !readRegistry(context, registry)) {
+        traceLayout(TracePoint::AfterLayout, check.sequence, "registry or snapshot lost after original layout");
+        return;
     }
-    if (const auto* track = metadata.latest(bridge)) reconcileTrack(context, widgets, *track);
+    const auto label = liveText(registry, check.label, mediaTitle);
+    if (stationLabel(label) == StationLabel::Other) {
+        traceLayout(TracePoint::AfterLayout, check.sequence, "station changed in original layout",
+            registry, {label, check.label, "post-layout"});
+        return;
+    }
+    const auto title = liveText(registry, check.title, songTitle);
+    const auto artist = check.single ? uintptr_t{} : liveText(registry, check.artist, artistName);
+    char expectedTitle[textCapacity]{};
+    std::memcpy(expectedTitle, track->title, textCapacity);
+    if (check.single) singleLine(expectedTitle, track->artist);
+    const int titleVisible = title ? int(rawEquals(title, expectedTitle)) : -1;
+    const int artistVisible = check.single ? -1 : artist ? int(rawEquals(artist, track->artist)) : -1;
+    static thread_local LONG lastVisibleSequence = 0;
+    static thread_local unsigned lastVisibleState = UINT32_MAX;
+    const unsigned state = (static_cast<unsigned>(titleVisible + 1) << 4) | static_cast<unsigned>(artistVisible + 1);
+    if (check.sequence != lastVisibleSequence || state != lastVisibleState) {
+        char line[128]{};
+        std::snprintf(line, sizeof(line), "[SpotifyMetadataDiag] After layout seq=%ld title=%d artist=%d.", check.sequence,
+            titleVisible, artistVisible);
+        logLine(line);
+        lastVisibleSequence = check.sequence;
+        lastVisibleState = state;
+    }
 }
 
 bool installUiPass(uintptr_t base) {
@@ -116,7 +356,6 @@ bool installUiPass(uintptr_t base) {
     const uintptr_t site = base + passRva;
     if (site % alignof(LONG64) || !matches(site, prologue) ||
         !matches(base + 0x530d3f2, callSite) || !matches(base + 0x530d61d, tableRead)) return false;
-
     const auto allocateNear = reinterpret_cast<decltype(&VirtualAlloc2)>(
         GetProcAddress(GetModuleHandleW(L"KernelBase.dll"), "VirtualAlloc2"));
     if (!allocateNear) return false;
@@ -130,11 +369,8 @@ bool installUiPass(uintptr_t base) {
     auto* relay = static_cast<uint8_t*>(allocateNear(GetCurrentProcess(), nullptr, pageSize,
         MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, &parameter, 1));
     if (!relay) return false;
-
-    // RIP-relative indirect jumps preserve all registers at both entry points.
     constexpr uint8_t jump[]{0xff,0x25,0x00,0x00,0x00,0x00};
-    constexpr size_t entrySize = 7;
-    constexpr size_t trampolineOffset = 32;
+    constexpr size_t entrySize = 7, trampolineOffset = 32;
     auto* trampoline = relay + trampolineOffset;
     const auto callback = reinterpret_cast<uintptr_t>(&layoutPass);
     const uintptr_t resume = site + entrySize;
@@ -150,7 +386,6 @@ bool installUiPass(uintptr_t base) {
         VirtualFree(relay, 0, MEM_RELEASE);
         return false;
     }
-
     originalPass = reinterpret_cast<LayoutPass>(trampoline);
     uint8_t redirected[]{0xe9,0,0,0,0,0x90,0x90,prologue[entrySize]};
     const auto delta = static_cast<LONG>(reinterpret_cast<intptr_t>(relay) - static_cast<intptr_t>(site + 5));
@@ -158,15 +393,12 @@ bool installUiPass(uintptr_t base) {
     LONG64 before = 0, after = 0;
     std::memcpy(&before, prologue, sizeof(before));
     std::memcpy(&after, redirected, sizeof(after));
-    const bool installed = InterlockedCompareExchange64(
-        reinterpret_cast<volatile LONG64*>(site), after, before) == before;
+    const bool installed = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(site), after, before) == before;
     DWORD unused = 0;
     VirtualProtect(reinterpret_cast<void*>(site), sizeof(prologue), protection, &unused);
     if (installed) {
         FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(site), sizeof(prologue));
-        logLine("[SpotifyMetadataPreview] Native song text reconciliation installed.");
-    } else {
-        VirtualFree(relay, 0, MEM_RELEASE);
-    }
+        logLine("[SpotifyMetadataPreview] SardineCat layout-pass refresh installed.");
+    } else VirtualFree(relay, 0, MEM_RELEASE);
     return installed;
 }
