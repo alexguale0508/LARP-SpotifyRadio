@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include "../src/radio-trial/MetadataRefresh.h"
+#include "../src/radio-trial/PortableUi.h"
 
 namespace {
 ULONGLONG clockMs = 1000;
@@ -407,11 +408,39 @@ void verifyNativeStationRecognition() {
     assert(replacementTitle.shows("Rebuilt inside Text") && movedArtist.shows("Same new track"));
     desktop.store(nullptr);
 }
+
+void verifyPortableObserver() {
+    using namespace spotify_radio;
+    portable_ui::setEnabled(true);
+    Widget station(mediaTitle, 1, spotifyLabel);
+    Widget action(123, 2, "Apagar");
+    Widget volume(124, 3, "Volumen (Alto)");
+    Widget title(songTitle, 4, "Original");
+    station.notify(rawProperty);
+    action.notify(rawProperty);
+    volume.notify(textProperty);
+    assert(portable_ui::current().station == PortableStation::Ours);
+    assert(portable_ui::current().prompt == PowerPrompt::TurnOff && portable_ui::current().volume == 100);
+    assert(action.writes == 0 && volume.writes == 0);
+    field(action.object, 0x80, screenId + 1);
+    action.replace("Encender");
+    action.notify(rawProperty); // Identical text on a different screen is ignored.
+    assert(portable_ui::current().prompt == PowerPrompt::TurnOff);
+    field(title.object, 0x12c, radioOffStyle);
+    title.notify(styleProperty);
+    assert(portable_ui::current().styleOff && title.writes == 0);
+    station.replace("Another station");
+    station.notify(rawProperty);
+    assert(portable_ui::current().station == PortableStation::Other);
+    assert(portable_ui::current().prompt == PowerPrompt::Unknown && portable_ui::current().volume == 0);
+    portable_ui::setEnabled(false);
+}
 }
 
 int main() {
     verifySnapshot();
     verifyLayout();
     verifyNativeStationRecognition();
+    verifyPortableObserver();
     std::puts("Native metadata PASS: WKTT and Spotify Radio labels, large indexed layouts, three-source snapshots, widget rebuilds, station isolation, diagnostics and ordered Text/RawText.");
 }

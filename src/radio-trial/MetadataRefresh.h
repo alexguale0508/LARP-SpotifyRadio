@@ -16,10 +16,11 @@ struct DesktopBridge {
     volatile LONG commands;
     volatile LONG selected;
     volatile LONG mediaNotice;
+    volatile LONG deviceTransport; // Uses the previous padding at offset 428.
 };
 static_assert(sizeof(DesktopBridge) == 432 && offsetof(DesktopBridge, title) == 32 &&
               offsetof(DesktopBridge, artist) == 224 && offsetof(DesktopBridge, pauseStatus) == 28 &&
-              offsetof(DesktopBridge, commands) == 416);
+              offsetof(DesktopBridge, commands) == 416 && offsetof(DesktopBridge, deviceTransport) == 428);
 
 struct TrackMetadata {
     LONG sequence = 0;

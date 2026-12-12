@@ -179,6 +179,21 @@ void update(uintptr_t widget, const uint32_t* property) {
     uint32_t name = 0;
     if ((key != rawProperty && key != textProperty && key != styleProperty) || !radioTextName(widget, name)) {
         original(widget, property);
+        if ((key == rawProperty || key == textProperty) && portable_ui::enabled.load(std::memory_order_relaxed) &&
+            portable_ui::station.load(std::memory_order_relaxed) == spotify_radio::PortableStation::Ours) {
+            // Read-only observer for portable action labels. The native
+            // station/title/artist bindings and artwork stay untouched.
+            uintptr_t table = 0;
+            uint32_t scope = 0, otherName = 0;
+            if (read(widget, table) && table == gameBase + textClass &&
+                read(widget + 0x80, scope) && scope == screenId &&
+                read(widget + 0x134, otherName) && otherName != mediaTitle &&
+                otherName != songTitle && otherName != artistName) {
+                char text[81]{};
+                describeLabel(widget, text);
+                portable_ui::observePrompt(text, GetTickCount64());
+            }
+        }
         return;
     }
 
@@ -203,11 +218,26 @@ void update(uintptr_t widget, const uint32_t* property) {
     if (stationUpdate) observeLabel(before, index);
 
     original(widget, property);
-    if (!stationUpdate) return; // The layout pass alone writes track metadata.
+    if (!stationUpdate) {
+        if (name == songTitle && (key == styleProperty || key == textProperty) &&
+            portable_ui::enabled.load(std::memory_order_relaxed)) {
+            uint32_t currentName = 0, style = 0;
+            if (radioTextName(widget, currentName) && currentName == songTitle && read(widget + 0x12c, style))
+                portable_ui::observeStyle(style == radioOffStyle);
+        }
+        return; // The layout pass alone writes track metadata.
+    }
     uint32_t currentName = 0, currentIndex = UINT32_MAX;
     if (!radioTextName(widget, currentName) || currentName != name ||
         !read(widget + 0x130, currentIndex) || currentIndex != index) return;
     const auto after = stationLabel(widget);
+    if (portable_ui::enabled.load(std::memory_order_relaxed)) {
+        const auto visible = compareText(widget, "");
+        if (after != StationLabel::Other || (before != StationLabel::Other && visible != TextMatch::Different))
+            portable_ui::observeStation(spotify_radio::PortableStation::Ours, GetTickCount64());
+        else if (visible == TextMatch::Different)
+            portable_ui::observeStation(spotify_radio::PortableStation::Other, GetTickCount64());
+    }
     if (after != StationLabel::Other && before == StationLabel::Other) observeLabel(after, index);
     if (after == StationLabel::StockWktt) applyText(widget, spotifyLabel);
     if (before != StationLabel::Other || after != StationLabel::Other)

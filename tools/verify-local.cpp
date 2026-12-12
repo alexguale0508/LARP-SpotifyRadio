@@ -232,6 +232,14 @@ static void verifyFolderOutput(const std::wstring& root) {
     const auto pid = GetCurrentProcessId();
     const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, radioStopName(pid).c_str());
     assert(stop);
+    const auto wheelName = L"Local\\LarpSpotifyRadio-" + std::to_wstring(pid);
+    const HANDLE wheelMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                               sizeof(DesktopBridge), wheelName.c_str());
+    assert(wheelMap && GetLastError() != ERROR_ALREADY_EXISTS);
+    auto* wheel = static_cast<DesktopBridge*>(MapViewOfFile(wheelMap, FILE_MAP_WRITE, 0, 0, sizeof(DesktopBridge)));
+    assert(wheel);
+    wheel->magic = 0x53505231;
+    wheel->pauseStatus = 1;
     const RadioLifetime lifetime(pid);
     SpatialBridge spatial{};
     int result = -1;
@@ -256,6 +264,17 @@ static void verifyFolderOutput(const std::wstring& root) {
     cabin();
     InterlockedExchange(&bridge->cmd, kPlay);
     assert(until([&] { cabin(); return bridge->status == 3 && pos() > paused; }));
+    const auto signalDevice = [&](uint32_t serial, spotify_radio::DeviceTransport state) {
+        InterlockedExchange64(&wheel->tick, static_cast<LONG64>(GetTickCount64()));
+        InterlockedExchange(&wheel->deviceTransport, static_cast<LONG>(spotify_radio::deviceTransportWord(serial, state)));
+    };
+    signalDevice(1, spotify_radio::DeviceTransport::Stopped);
+    assert(until([&] { cabin(); return bridge->status == 2; }));
+    const auto devicePaused = pos();
+    for (unsigned i = 0; i < 15; ++i) { cabin(); Sleep(10); }
+    assert(pos() == devicePaused);
+    signalDevice(2, spotify_radio::DeviceTransport::Listening);
+    assert(until([&] { cabin(); return bridge->status == 3 && pos() > devicePaused; }));
     setSpatialPause(spatial, 2);
     for (unsigned i = 0; i < 8; ++i) { cabin(); Sleep(10); }
     const auto gamePaused = pos();
@@ -283,8 +302,10 @@ static void verifyFolderOutput(const std::wstring& root) {
     assert(result == 0);
     UnmapViewOfFile(bridge);
     CloseHandle(mapping);
+    UnmapViewOfFile(wheel);
+    CloseHandle(wheelMap);
     CloseHandle(stop);
-    std::puts("Folder output PASS: real XAudio2, VISE pause/resume, shared transport and cabin/exterior/range transitions.");
+    std::puts("Folder output PASS: real XAudio2, pause/resume, personal device transport and cabin/exterior/range transitions.");
 }
 
 int wmain(int argc, wchar_t** argv) {

@@ -607,17 +607,9 @@ std::wstring sourceFolder(const std::wstring& ini) {
     return expanded && expanded <= ARRAYSIZE(raw) ? std::wstring(raw) : std::wstring{};
 }
 
-// The station script's block of the title and artist for the radio wheel (the same layout DesktopBridge.h has).
-struct WheelBridge {
-    uint32_t magic;
-    volatile LONG active;
-    volatile LONG64 tick;
-    volatile LONG sequence;
-    uint32_t titleSize, artistSize;
-    volatile LONG pauseStatus;
-    char title[192], artist[192];
-};
-static_assert(sizeof(WheelBridge) == 416 && offsetof(WheelBridge, title) == 32 && offsetof(WheelBridge, artist) == 224);
+#include "../radio-trial/MetadataRefresh.h"
+#include "PersonalRadio.h"
+using WheelBridge = DesktopBridge;
 
 void publishWheel(WheelBridge& wheel, const std::string& title, const std::string& artist) {
     const LONG sequence = wheel.sequence;
@@ -819,6 +811,7 @@ int runFolderMode(DWORD pid, const RadioLifetime& game, SpatialBridge* spatial, 
     folder_radio::ControlInput controls(ini);
     std::string wheelTitle = "\x01", wheelArtist;
     bool pausedByGame = false;
+    LONG lastDeviceCommand = 0;
     SpatialSample inputState{};
     while (game.alive()) {
         const ULONGLONG now = GetTickCount64();
@@ -854,6 +847,17 @@ int runFolderMode(DWORD pid, const RadioLifetime& game, SpatialBridge* spatial, 
         }
         if (wheel) {  // the game's pause or map screen pauses the music, and resumes it only if we paused it
             const LONG screen = wheel->pauseStatus;
+            const LONG device = InterlockedCompareExchange(&wheel->deviceTransport, 0, 0);
+            if (screen != 2 && device != lastDeviceCommand) {
+                lastDeviceCommand = device;
+                const auto mode = spotify_radio::deviceTransportMode(static_cast<uint32_t>(device));
+                const auto tick = static_cast<ULONGLONG>(InterlockedCompareExchange64(&wheel->tick, 0, 0));
+                if (tick && (now <= tick || now - tick <= 1000) && !(cmd & (folder_radio::kPlay | folder_radio::kPause))) {
+                    if (mode == spotify_radio::DeviceTransport::Listening) player.command(folder_radio::kPlay);
+                    if (mode == spotify_radio::DeviceTransport::Stopped) player.command(folder_radio::kPause);
+                    if (mode != spotify_radio::DeviceTransport::Idle) pausedByGame = false;
+                }
+            }
             if (screen == 2 && player.playing() && !pausedByGame) { player.command(folder_radio::kPause); pausedByGame = true; }
             else if (screen == 1 && pausedByGame) { player.command(folder_radio::kPlay); pausedByGame = false; }
         }

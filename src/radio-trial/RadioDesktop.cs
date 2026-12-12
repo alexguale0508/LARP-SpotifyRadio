@@ -18,6 +18,8 @@ internal static class RadioDesktop {
     const int TextBytes=192;
     const int TrackOffset=32;
     const int ArtistOffset=224;
+    const int DeviceTransportOffset=428;
+    const int DeviceListening=1, DeviceStopped=2;
     static readonly object logLock=new object();
     static StreamWriter log;
     static CardState cardState;
@@ -113,15 +115,16 @@ internal static class RadioDesktop {
 
     static void WatchGamePause(MemoryMappedViewAccessor view, ManualResetEvent stop,
                                EventWaitHandle transportReady, Func<GlobalSystemMediaTransportControlsSession,bool> filter,
-                               bool autoPlayOnTune) {
+                               bool autoPlayOnTune, bool autoPlayPersonal) {
         try {
             var request=GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask();
             if(!request.Wait(4000)) { Note("Spotify pause control initialization timed out.");return; }
             var manager=request.Result;
             GlobalSystemMediaTransportControlsSession owner=null;
+            GlobalSystemMediaTransportControlsSession deviceSession=null, pausedDeviceSession=null;
             Task<bool> pendingPause=null;
             bool inMenu=false, sawPaused=false;
-            int lastGameState=0, lastCommand=0;
+            int lastGameState=0, lastCommand=0, lastDevice=0;
             bool lastSelected=false;
             var wakes = transportReady == null ? new WaitHandle[]{stop} : new WaitHandle[]{stop,transportReady};
             while(WaitHandle.WaitAny(wakes,100)!=0) {
@@ -135,7 +138,45 @@ internal static class RadioDesktop {
                 if(gameState!=0)inMenu=gameState==2;
                 try {
                     bool selected = view.ReadInt32(420)==1 && PlayingStation(view,GetTickCount64());
-                    if (autoPlayOnTune && selected && !lastSelected) {
+                    int device=view.ReadInt32(DeviceTransportOffset);
+                    int deviceMode=device&3;
+                    if(device!=lastDevice && !inMenu && owner==null && pendingPause==null) {
+                        lastDevice=device;
+                        ulong now=GetTickCount64(), tick=view.ReadUInt64(8);
+                        if(tick!=0 && tick<=now && now-tick<=1000) {
+                            if(deviceMode==DeviceListening) {
+                                deviceSession=UniqueSession(manager,filter);
+                                if(deviceSession!=null) {
+                                    var status=deviceSession.GetPlaybackInfo();
+                                    if((autoPlayPersonal || Object.Equals(pausedDeviceSession,deviceSession)) &&
+                                       status.Controls.IsPlayEnabled &&
+                                       (status.PlaybackStatus==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused ||
+                                        status.PlaybackStatus==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped) &&
+                                       view.ReadInt32(DeviceTransportOffset)==device) {
+                                        var play=deviceSession.TryPlayAsync().AsTask();
+                                        Note(play.Wait(750)&&play.Result ? "Personal device: play accepted." :
+                                                                        "Personal device: play not confirmed.");
+                                    }
+                                }
+                                pausedDeviceSession=null;
+                            } else if(deviceMode==DeviceStopped && deviceSession!=null) {
+                                var player=UniqueSession(manager,filter);
+                                if(Object.Equals(player,deviceSession)) {
+                                    var status=player.GetPlaybackInfo();
+                                    if(status.PlaybackStatus==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing &&
+                                       status.Controls.IsPauseEnabled && view.ReadInt32(DeviceTransportOffset)==device) {
+                                        var pause=player.TryPauseAsync().AsTask();
+                                        if(pause.Wait(750)&&pause.Result) {
+                                            pausedDeviceSession=player;
+                                            Note("Personal device: pause accepted.");
+                                        } else Note("Personal device: pause not confirmed.");
+                                    }
+                                }
+                                deviceSession=null;
+                            }
+                        }
+                    }
+                    if (autoPlayOnTune && selected && !lastSelected && deviceMode!=DeviceListening) {
                         var tuned = UniqueSession(manager, filter);
                         if (tuned != null) {
                             var playback = tuned.GetPlaybackInfo();
@@ -596,7 +637,10 @@ internal static class RadioDesktop {
                             metadata.Start();
                             bool autoPlayOnTune = String.Equals(Option(folder,"Source","Mode","app"),"ytmdesktop",StringComparison.OrdinalIgnoreCase) &&
                                 Option(folder,"YTMDesktop","AutoPlayOnTune","0")=="1";
-                            var pause=new Thread(()=>WatchGamePause(view,stop,transportReady,filter,autoPlayOnTune));
+                            bool autoPlayPersonal=autoPlayOnTune ||
+                                String.Equals(selectedSource,"app",StringComparison.OrdinalIgnoreCase) ||
+                                String.Equals(selectedSource,"spotify",StringComparison.OrdinalIgnoreCase);
+                            var pause=new Thread(()=>WatchGamePause(view,stop,transportReady,filter,autoPlayOnTune,autoPlayPersonal));
                             pause.IsBackground=true;
                             pause.Start();
                             try {

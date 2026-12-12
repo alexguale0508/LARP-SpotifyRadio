@@ -201,6 +201,7 @@ void refreshTrack(uintptr_t context, const DesktopBridge* bridge, LONG sequence,
     }
     if (watchSelector.load(std::memory_order_relaxed))
         selectorLayoutAt.store(GetTickCount64(), std::memory_order_release);
+    portable_ui::observeLayout(GetTickCount64());
     const auto title = resolveField(registry, titleIndex.load(std::memory_order_relaxed), songTitle);
     auto artist = resolveField(registry, artistIndex.load(std::memory_order_relaxed), artistName);
     if (!title.widget) {
@@ -213,7 +214,9 @@ void refreshTrack(uintptr_t context, const DesktopBridge* bridge, LONG sequence,
         return;
     }
     uint32_t style = 0;
-    if (!read(title.widget + 0x12c, style) || style == radioOffStyle) {
+    const bool styleRead = read(title.widget + 0x12c, style);
+    if (styleRead) portable_ui::observeStyle(style == radioOffStyle);
+    if (!styleRead || style == radioOffStyle) {
         traceLayout(TracePoint::Style, sequence, style == radioOffStyle ? "radio off style" : "title style unreadable",
             registry, label, title, artist);
         return;

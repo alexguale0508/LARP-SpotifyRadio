@@ -33,6 +33,8 @@ RADIO_IMPORT void showNotification(const char*);
 #include "RadioClaim.h"
 #include "../spatial-radio/VehiclePosition.h"
 #include "../spatial-radio/SpatialSettings.h"
+#include "PortableUi.h"
+#include "PersonalRadioInput.h"
 namespace {
 std::atomic<bool> radioStopping{false};
 HANDLE stopEvent = nullptr;
@@ -451,6 +453,19 @@ void trial() {
     const auto notifications = NotificationSettings::load();
     const bool entryDiagnostics = GetPrivateProfileIntW(L"Diagnostics", L"RadioEntry", 0, settingsFile.c_str()) == 1;
     const bool controlsEnabled = GetPrivateProfileIntW(L"Controls", L"Enabled", 1, settingsFile.c_str()) == 1;
+    const bool personalEnabled = GetPrivateProfileIntW(L"PersonalRadio", L"Enabled", 1, settingsFile.c_str()) == 1;
+    constexpr uint64_t onFootNative = 0x4C80A64DFE011982ull;
+    const bool hasOnFoot = personalEnabled && nativeExists(onFootNative);
+    if (personalEnabled) logLine(hasOnFoot
+        ? "[SpotifyPersonal] Native on-foot tuning enabled."
+        : "[SpotifyPersonal] On-foot native unavailable. Manual device shortcuts only.");
+    spotify_radio::PersonalRadio personal;
+    spotify_radio::PersonalTransport personalTransport;
+    personal_radio_input::Input personalInput;
+    auto previousDevice = spotify_radio::FootMode::Off;
+    auto previousIntent = spotify_radio::DeviceTransport::Idle;
+    unsigned previousPortableVolume = 100;
+    uint32_t deviceSerial = 0;
     if ((bridge || spatial) && pause_signal::supported(base)) {
         try {
             std::thread(pause_signal::run, base, bridge, stopEvent, spatial).detach();
@@ -505,7 +520,7 @@ void trial() {
         vehicle_position::Entity nativeTarget{};
         EntryRadioSample sample;
         const bool retuning = (call(retuningNative) & 0xff) != 0;
-        const auto gain = emitter.update(seated, selected, retuning, radioRange, receiverOff,
+        auto gain = emitter.update(seated, selected, retuning, radioRange, receiverOff,
             [&](const auto& vehicle, bool& off) {
                 const bool isSpotifyReceiver = spotifyReceiverOn(base, vehicle, off, seated,
                     canCheckVehiclePower, canReadEngineAudio, powerSuppressed, sample);
@@ -514,6 +529,55 @@ void trial() {
             }, readCamera);
         if (nativeBackendActive && metadataStaticAbiValid)
             metadata_native::setTargetEntity(nativeTarget.a, nativeTarget.b);
+
+        const bool paused = spatialPaused(*spatial);
+        const bool vehicleAudio = gain.left > 0 || gain.right > 0;
+        using spotify_radio::FootMode;
+        auto device = FootMode::Off;
+        if (personalEnabled) {
+            vehicle_position::Entity ped{};
+            if (!seated) ped = vehicle_position::call<vehicle_position::Entity>(vehicle_position::player);
+            const bool onFoot = ped && hasOnFoot && (vehicle_position::call<uint32_t>(onFootNative, ped.a, ped.b) & 0xff);
+            if (!paused) portable_ui::setEnabled(onFoot);
+            spotify_radio::PersonalRadioInput input{};
+            input.now = GetTickCount64();
+            input.eligible = ped && (onFoot || !hasOnFoot);
+            input.nativeOnFoot = onFoot;
+            input.tunerIdle = index == noStation;
+            input.selected = selected;
+            input.retuning = retuning;
+            input.paused = paused;
+            input.hints = portable_ui::current();
+            input.shortcut = personalInput.shortcut(input.eligible && !paused && controlsEnabled);
+            if (controlsEnabled && !paused && personal.pollPowerButton(input))
+                input.powerButton = personalInput.powerButton(input.now);
+            const bool place = personal.step(input);
+            device = personal.current();
+            if (device == FootMode::Headgear) {
+                gain = {1, 1};
+            } else if (device == FootMode::Portable && ped) {
+                const auto here = vehicle_position::call<vehicle_position::Vector>(vehicle_position::coords, ped.a, ped.b, 1ull).xyz();
+                if (place) personal.place(here);
+                const auto camera = readCamera();
+                gain = personal.gain(here, camera.position.xyz(), camera.right.xyz(), radioRange);
+            }
+            if (device != FootMode::Off) {
+                receiverOff = false; // The last vehicle cannot mute a personal device.
+                powerSuppressed = false;
+            }
+            personalTransport.step(device != FootMode::Off, vehicleAudio, seated);
+            const auto portableVolume = personal.portableVolume();
+            if (device != previousDevice || portableVolume != previousPortableVolume) {
+                char line[176]{};
+                const char* name = device == FootMode::Headgear ? "headgear" : device == FootMode::Portable ? "portable" : "off";
+                std::snprintf(line, sizeof(line), "[SpotifyPersonal] device=%s level=%u nativeOnFoot=%d station=%u prompt=%u.",
+                    name, portableVolume, onFoot, static_cast<unsigned>(input.hints.station),
+                    static_cast<unsigned>(input.hints.prompt));
+                logLine(line);
+                previousDevice = device;
+                previousPortableVolume = portableVolume;
+            }
+        }
         if (powerSuppressed && !lastPowerSuppressed) {
             logLine(seated ? "[RadioSpatial] Stock vehicle radio predicate blocked cabin playback."
                            : "[RadioSpatial] Stock vehicle radio predicate blocked exterior playback.");
@@ -550,7 +614,9 @@ void trial() {
             (vehicle_position::call<uint32_t>(dialogueNative, 0ull) & 0xff) != 0;
         const bool cinematic = audible && canReadCinematic && (call(cinematicNative) & 0xff) != 0;
         const bool gameplay = bridge && InterlockedCompareExchange(&bridge->pauseStatus, 0, 0) == 1;
-        const bool watchSelector = controlsEnabled && seated && selected && !receiverOff && bridge &&
+        const bool personalActive = device != FootMode::Off;
+        const bool listening = selected || personalActive;
+        const bool watchSelector = controlsEnabled && ((seated && selected) || personalActive) && !receiverOff && bridge &&
             gameplay && selectorUiAvailable;
         metadata_preview::watchSelector.store(watchSelector, std::memory_order_relaxed);
         if (!watchSelector) metadata_preview::selectorLayoutAt.store(0, std::memory_order_relaxed);
@@ -559,18 +625,25 @@ void trial() {
             ? metadata_native::selectorRecent(now, metadata_preview::selectorLifetimeMs)
             : metadata_preview::selectorRecent(
                 metadata_preview::selectorLayoutAt.load(std::memory_order_relaxed), now));
-        publishSpatial(*spatial, gain, seated, dialogue, cinematic, receiverOff, selected, selector);
+        publishSpatial(*spatial, gain, seated || device == FootMode::Headgear, dialogue, cinematic,
+            receiverOff, listening, selector);
         if (bridge) {
-            metadata_preview::diagnosticSelected.store(selected, std::memory_order_relaxed);
-            metadata_preview::queueTrackChange(*bridge, selected && seated && !receiverOff);
+            metadata_preview::diagnosticSelected.store(listening, std::memory_order_relaxed);
+            metadata_preview::queueTrackChange(*bridge, ((selected && seated) || personalActive) && !receiverOff);
             const bool active = gain.left > 0 || gain.right > 0;
             InterlockedExchange(&bridge->active, active ? 1 : 0);
-            InterlockedExchange(&bridge->selected, selected ? 1 : 0);
+            InterlockedExchange(&bridge->selected, listening ? 1 : 0);
             InterlockedExchange64(&bridge->tick, static_cast<LONG64>(GetTickCount64()));
-            if (notifications.multimedia && selected && InterlockedExchange(&bridge->mediaNotice, 0))
+            const auto intent = personalTransport.current();
+            if (intent != previousIntent) {
+                const auto command = spotify_radio::deviceTransportWord(++deviceSerial, intent);
+                InterlockedExchange(&bridge->deviceTransport, static_cast<LONG>(command));
+                previousIntent = intent;
+            }
+            if (notifications.multimedia && listening && InterlockedExchange(&bridge->mediaNotice, 0))
                 showNotification("Spotify Radio: media session unavailable.");
-            if (notifications.track && selected && active) showNowPlaying(*bridge, displayedSequence);
-            if (!selected) displayedSequence = 0;
+            if (notifications.track && listening && active) showNowPlaying(*bridge, displayedSequence);
+            if (!listening) displayedSequence = 0;
         }
         if (selected && !wasSelected) {
             logLine("[RadioTrial] Confirmed selection: spotify_radio.");
@@ -586,6 +659,7 @@ void trial() {
 
 void requestRadioStop() {
     radioStopping.store(true);
+    portable_ui::setEnabled(false);
     metadata_preview::watchSelector.store(false, std::memory_order_release);
     metadata_preview::desktop.store(nullptr, std::memory_order_release);
     if (stopEvent) SetEvent(stopEvent);
