@@ -21,7 +21,7 @@ function s4k(x, y) {
         bits.reduce((offset, bit, i) => offset | (bit << i), 0) * 8;
 }
 
-function encode(rgb) {
+export function encode(rgb) {
     if (rgb.length !== width * width * 3) throw new Error('Expected 256 × 256 RGB input.');
     const tiled = Buffer.alloc(tileSize);
     for (let y = 0; y < 64; ++y) {

@@ -1,0 +1,8 @@
+/build/
+/node_modules/
+*.exe
+*.dll
+*.artwork
+*.ytmusic-original
+*.enabled
+*.disabled

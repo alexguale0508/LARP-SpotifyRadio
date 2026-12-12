@@ -1,0 +1,5 @@
+*.cmd text eol=crlf
+*.sh text eol=lf
+*.tile binary
+*.ico binary
+*.png binary

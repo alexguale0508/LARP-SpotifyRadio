@@ -4,6 +4,8 @@
 
 Listen to Spotify desktop through the game's native radio selector. This pre-release uses the WKTT slot for Spotify Radio. Music plays in stereo inside the cabin and follows the vehicle outside, with directional audio and distance attenuation.
 
+An experimental [YTMDesktop variant](ytmdesktop/) is available as a separate build. Both variants use WKTT, so install only one at a time.
+
 ## Graphical installer
 
 Download and extract `SpotifyRadio-v1.1.3-pre-release.zip`. Open

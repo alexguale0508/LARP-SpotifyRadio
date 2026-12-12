@@ -1,0 +1,17 @@
+import sharp from 'sharp';
+import fs from 'node:fs';
+import {fileURLToPath} from 'node:url';
+import {encode} from '../../../tools/prepare-wktt-logo.mjs';
+process.chdir(fileURLToPath(new URL('.',import.meta.url)));
+const svg=fs.readFileSync('station.svg');
+if (/href="(?!#)|<!|url\((?!#)/i.test(svg.toString())) throw Error('Only local geometry is allowed.');
+const picture=sharp(svg).resize(256,256);
+const raw=await picture.clone().flatten({background:'#000000'}).removeAlpha().raw().toBuffer();
+fs.writeFileSync('station.tile',encode(raw));
+const png=await picture.png().toBuffer();
+fs.writeFileSync('station.png',png);
+const header=Buffer.alloc(22);
+header.writeUInt16LE(1,2); header.writeUInt16LE(1,4);
+header.writeUInt16LE(1,10); header.writeUInt16LE(32,12);
+header.writeUInt32LE(png.length,14); header.writeUInt32LE(22,18);
+fs.writeFileSync('station.ico',Buffer.concat([header,png]));
