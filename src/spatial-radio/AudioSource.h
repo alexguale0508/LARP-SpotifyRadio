@@ -23,7 +23,7 @@ struct AudioSource {
         const auto* name = separator ? separator + 1 : path;
         const DWORD attributes = GetFileAttributesW(path);
         if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) return {Mode::Disabled, {}};
-        for (const auto* allowed : {L"vlc.exe", L"AppleMusic.exe", L"TIDAL.exe", L"Deezer.exe"}) {
+        for (const auto* allowed : {L"vlc.exe", L"AppleMusic.exe", L"TIDAL.exe", L"TIDALPlayer.exe", L"Deezer.exe"}) {
             if (!_wcsicmp(name, allowed))
                 return {Mode::External, path};
         }

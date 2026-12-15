@@ -75,14 +75,18 @@ internal static class RadioDesktop {
         if (!String.Equals(mode, "external", StringComparison.OrdinalIgnoreCase)) return session => false;
         var image = Option(folder, "Source", "ExecutablePath", "");
         var selected = Option(folder, "Source", "SessionId", "");
-        var names = new[]{"vlc.exe", "AppleMusic.exe", "TIDAL.exe", "Deezer.exe"};
+        var names = new[]{"vlc.exe", "AppleMusic.exe", "TIDAL.exe", "TIDALPlayer.exe", "Deezer.exe"};
         if (image.Length < 4 || image[1] != ':' || image[2] != '\\' || !File.Exists(image) ||
             !names.Contains(Path.GetFileName(image), StringComparer.OrdinalIgnoreCase) || String.IsNullOrWhiteSpace(selected))
             return session => false;
         // A browser session can represent any tab in the browser process.
         if (new[]{"chrome", "firefox", "msedge", "opera", "vivaldi", "brave", "discord"}.Any(
             id => selected.IndexOf(id, StringComparison.OrdinalIgnoreCase) >= 0)) return session => false;
-        if (selected.IndexOf(Path.GetFileNameWithoutExtension(image),StringComparison.OrdinalIgnoreCase)<0) return session => false;
+        // TIDAL renders audio in the TIDALPlayer.exe helper, which shares the
+        // parent app's GSMTC identity (com.squirrel.TIDAL.TIDAL).
+        var stem = Path.GetFileNameWithoutExtension(image);
+        if (stem.EndsWith("Player", StringComparison.OrdinalIgnoreCase)) stem = stem.Substring(0, stem.Length - 6);
+        if (selected.IndexOf(stem,StringComparison.OrdinalIgnoreCase)<0) return session => false;
         return session => String.Equals(session.SourceAppUserModelId, selected, StringComparison.OrdinalIgnoreCase);
     }
 
