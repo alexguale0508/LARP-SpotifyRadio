@@ -215,7 +215,30 @@ static void verifyHeadgearTransport() {
     assert(transport.current() == DeviceTransport::Listening);
 }
 
+static void verifyVehicleActivation() {
+    VehicleActivation v;
+    assert(!v.sample(true,false,true,false,100));
+    assert(v.sample(true,true,false,false,150)); // initial confirmed on
+    assert(!v.sample(true,true,false,false,200)); // manual pause remains paused
+    assert(!v.sample(true,false,false,true,250)); // retuning
+    assert(!v.sample(true,false,false,false,300)); // unknown
+    assert(!v.sample(true,true,false,false,350));
+    assert(!v.sample(true,false,true,false,400));
+    assert(!v.sample(true,true,false,false,450)); // short gap
+    assert(!v.sample(true,false,true,false,500));
+    assert(!v.sample(true,false,true,false,750));
+    assert(v.sample(true,true,false,false,800)); // real off/on
+    assert(!v.sample(true,true,false,false,850));
+    assert(!v.sample(false,false,false,false,900));
+    assert(v.sample(true,true,false,false,950));
+    const auto word=deviceTransportWord(0xffffffffu,DeviceTransport::Listening,true);
+    assert(deviceVehiclePlay(word)&&deviceTransportMode(word)==DeviceTransport::Listening);
+    assert(!deviceVehiclePlay(deviceTransportWord(9,DeviceTransport::Stopped,true)));
+    assert(!deviceVehiclePlay(deviceTransportWord(9,DeviceTransport::Listening)));
+}
+
 int main() {
+    verifyVehicleActivation();
     assert(portablePrompt("Turn On").power == PowerPrompt::TurnOn);
     assert(portablePrompt("APAGAR").power == PowerPrompt::TurnOff);
     assert(portablePrompt("VOLUME (HIGH)").volume == 100);
@@ -230,5 +253,16 @@ int main() {
     verifyPortable();
     verifyTransport();
     verifyHeadgearTransport();
+    ReceiverTransport headset;
+    headset.step(true,false,100,true);
+    assert(headset.current()==DeviceTransport::HeadgearListening);
+    headset.step(false,true,150);
+    headset.step(false,true,400);
+    assert(headset.current()==DeviceTransport::Stopped);
+    headset.step(true,false,450,true);
+    assert(headset.current()==DeviceTransport::HeadgearListening);
+    headset.step(true,false,500);
+    assert(headset.current()==DeviceTransport::Listening);
+    assert(deviceTransportMode(deviceTransportWord(1,DeviceTransport::HeadgearListening))==DeviceTransport::HeadgearListening);
     std::puts("Personal radio PASS: headgear retune and power-off, portable tuning and volume, distance, inactive prompts and vehicle handoff.");
 }

@@ -1,3 +1,51 @@
+# 2.1.0-alpha.4 (development)
+
+- Stamp native loader, spatial audio and metadata startup logs with the compiled semantic version, shared build ID and UTC build time. No playback changes.
+
+- Performance and stability only: radial-only input uses the 50 ms game loop; native selector and touchpad timing remains unchanged. Share focus and pause checks, reduce duplicate SDL device discovery and avoid repeated media-session allocations.
+- Retry failed desktop command bridge mapping instead of retaining an unusable handle. Recheck foreground before dispatching track/desktop commands.
+- Add offline comparison of existing audio diagnostic intervals and synthetic regression tests; no runtime diagnostics format or end-user features added.
+- Keep DSP, buffer sizes, route verification cadence and receiver ownership rules unchanged. Hardware benchmark and Windows build pending.
+
+# 2.1.0-alpha.3 (development)
+
+- Installer automatically configures native Sony/XInput compatibility and map touchpad mode; upgrades older launcher receipts and removes its owned settings during uninstall while preserving unrelated edits.
+
+- Steam Input radial-menu media commands through configurable radio-only keys, without requiring SDL3 or changing the native DualSense backend. Reuse shared next/previous arbitration, local/desktop media transport, and Volume Booster.
+- Native Valve SDL touchpads remain optional; avoid simultaneous Steam Input and native pad mappings. Windows hardware and build validation pending.
+
+# 2.1.0-alpha.2 (development)
+
+- Correct Sony swipe launcher configuration for newer runners supporting persistent user.ps1; retain legacy handling and conservative backup restoration. Add map-mode warnings and privacy-filtered track command diagnostics.
+
+- Add Steam Deck detection and shared Sony/Valve swipe recognition for host-exposed SDL3 touchpads. Left pad by default; optional right or both. Independent Steam Controller and Deck gesture switches.
+- Confirmed vehicle radio activation now requests explicit Play across desktop and local sources, even when the optional first-tune preference is disabled. Preserve manual pause while the same receiver remains active; rearm after verified power-off or station change.
+- Add source-level vehicle activation and touchpad regression fixtures; retain existing peak limits, debounce and native glyph rendering.
+
+# 2.1.0-alpha.1 (development)
+
+- Experimental native Steam Controller trigger support through the host's existing SDL3 gamepads; reuse game-rendered LT/RT action glyphs with no new overlay or SDL dependency. Existing Steam Input XInput emulation remains supported.
+
+- Experimental dedicated Apple Music source and separate verified output settings.
+- Volume Booster (0–200%), first-tune autoplay and track popups generalized across sources; preserve legacy preferences and per-source gains.
+- Native station and track labels, diagnostics and installer source controls updated. Windows verification is pending.
+
+# 2.0.1-beta.1 (development)
+
+- Pre-review cleanup: table-based Bluetooth CRC, consolidated live registry header read, bounded headphone session discovery with confirmed gameplay gating, and CRC corruption regression tests.
+
+- Diagnostic reports now identify the compiled installer version and SHA-256 of the exporting EXE; no hardcoded legacy diagnostic version. Build-time regression checks prevent stale version strings.
+
+- Request playback on confirmed headphone tune/equip, retain confirmed power-off pause and receiver handoff rules, and wake desktop transport on receiver changes.
+
+- Final hot-path cleanup: back off disconnected controller polling, avoid redundant selector and native metadata work, cache repeated audio smoothing coefficients, preserve silent-block envelopes, and avoid ranking a single media session. Existing quality, buffering and control timing defaults remain unchanged.
+
+- Add a root one-click installer builder with automatic provisioning and caching of the pinned, signed Windows x64 Node.js runtime. The resulting installer embeds Node.js and its license notices; end users need no separate runtime.
+
+- Automatically configure Sony touchpad map mode during installation and update, with transactional backup, recovery and safe uninstall. The Windows installer build includes launcher regression checks.
+
+- Port native controller action glyphs, trigger navigation and Sony swipe input from SardineCat alpha.35 into upstream v2.0.1. Windows/in-game integration validation pending. See [beta notes](docs/Release-v2.0.1-beta.1.md).
+
 # Changelog
 
 ## 2.0.1

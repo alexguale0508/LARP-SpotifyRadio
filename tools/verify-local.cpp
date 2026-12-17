@@ -78,7 +78,7 @@ static void verifyGainParity(const std::wstring& root) {
     write(L"Spatial", L"RadioVolume", L"0.75");
     write(L"YTMDesktop", L"MasterVolume", L"75 ; numeric percent");
     const auto almostEqual = [](float a, float b) { return std::abs(a - b) < 0.00001f; };
-    for (const auto source : {AudioSource::Mode::Spotify, AudioSource::Mode::YTMusicDesktop, AudioSource::Mode::Folder}) {
+    for (const auto source : {AudioSource::Mode::Spotify, AudioSource::Mode::YTMusicDesktop, AudioSource::Mode::Folder, AudioSource::Mode::AppleMusic}) {
         const auto settings = SpatialSettings::load(ini.c_str(), source);
         assert(almostEqual(settings.radioVolume, 0.75f) && settings.range == 35.0f);
         const unsigned frames = source == AudioSource::Mode::Folder ? 882 : 441;
@@ -134,6 +134,11 @@ static void verifyGainParity(const std::wstring& root) {
     assert(almostEqual(volume.load(), 0.8f) && almostEqual(ytm.read(ini.c_str()), 0.8f));
     write(L"YTMDesktop", L"MasterVolume", L"150");
     assert(almostEqual(ytm.read(ini.c_str()), 1.5f) && almostEqual(desktop.read(ini.c_str()), 0.8f));
+    const RadioVolumeSetting apple(AudioSource::Mode::AppleMusic), local(AudioSource::Mode::Folder);
+    write(L"AppleMusic",L"MasterVolume",L"180");
+    write(L"LocalMusic",L"MasterVolume",L"125");
+    assert(almostEqual(apple.read(ini.c_str()),1.8f) && almostEqual(local.read(ini.c_str()),1.25f));
+    assert(almostEqual(desktop.read(ini.c_str()),0.8f));
     write(L"YTMDesktop", L"MasterVolume", L"202");
     assert(ytm.read(ini.c_str()) == 2.0f);
     write(L"Spatial", L"InteriorVolume", L"2.0");

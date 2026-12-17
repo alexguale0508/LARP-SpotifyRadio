@@ -37,6 +37,9 @@ RADIO_IMPORT void showNotification(const char*);
 #include "../spatial-radio/SpatialSettings.h"
 #include "PortableUi.h"
 #include "PersonalRadioInput.h"
+#include "ControllerTrackInput.h"
+#include "SonyTouchWin.h"
+#include "../../build/RadioBuildIdentity.h"
 namespace {
 std::atomic<bool> radioStopping{false};
 HANDLE stopEvent = nullptr;
@@ -474,12 +477,36 @@ void trial() {
     const bool canReadRadioSelector = controlsEnabled && pause_signal::selectorSupported(base);
     if (controlsEnabled && !canReadRadioSelector) logLine("[RadioTrial] Native radio selector unavailable; direct track controls disabled.");
     folder_radio::ControlInput trackControls(settingsFile);
+    const bool triggersEnabled=controlsEnabled && GetPrivateProfileIntW(L"Controls",L"RadioTriggers",1,settingsFile.c_str())==1;
+    metadata_preview::nativeTrackHints.store(triggersEnabled && canReadRadioSelector &&
+        GetPrivateProfileIntW(L"Controls",L"NativeActionGlyphs",1,settingsFile.c_str())==1);
+    wchar_t touchMode[16]{};
+    const DWORD touchLength=GetEnvironmentVariableW(L"LARP_DS_TOUCHPAD",touchMode,16);
+    const bool touchpadSwipes=controlsEnabled && GetPrivateProfileIntW(L"Controls",L"TouchpadSwipes",1,settingsFile.c_str())==1;
+    const bool swipesEnabled=touchpadSwipes && touchLength==3 && !_wcsicmp(touchMode,L"map");
+    const bool steamSwipes=touchpadSwipes && GetPrivateProfileIntW(L"Controls",L"SteamTouchpadSwipes",1,settingsFile.c_str())==1;
+    const bool deckSwipes=touchpadSwipes && GetPrivateProfileIntW(L"Controls",L"SteamDeckTouchpadSwipes",1,settingsFile.c_str())==1;
+    const unsigned configuredPad=GetPrivateProfileIntW(L"Controls",L"SteamTouchpadMode",0,settingsFile.c_str());
+    const unsigned steamPadMode=configuredPad<=2?configuredPad:0;
+    if(swipesEnabled)logLine("[SpotifyControls] Sony swipe path enabled (map).");
+    else if(touchpadSwipes) {
+        logLine("[SpotifyControls] Sony swipe path disabled; requires LARP_DS_TOUCHPAD=map.");
+        showNotification("Radio touchpad: map mode missing. Check launcher and restart game.");
+    } else logLine("[SpotifyControls] Sony swipe path disabled by settings.");
+    const bool steamControllers=GetPrivateProfileIntW(L"Controls",L"SteamControllerSdl",1,settingsFile.c_str())==1;
+    controller_track::Input triggerInput(steamControllers);
+    bool loggedSteam=false,loggedValveTouch=false;
+    const bool valveSwipes=steamSwipes||deckSwipes;
+    // Stable buffers for overlapped reads, matching the process-lifetime native hooks.
+    auto* touch=swipesEnabled?new controller_track::SonyTouchReader():nullptr;
+    uint64_t lastTrackInput=0;
+    unsigned touchOwner=0;
     const DWORD pid = GetCurrentProcessId();
     const auto pidText = std::to_wstring(pid);
     const bool folderSource = sourceMode == AudioSource::Mode::Folder;
     const auto folderMapping = L"Local\\LarpRadioFolder-" + pidText;
     const auto transportName = L"Local\\SpotifyRadio-Transport-" + pidText;
-    const HANDLE trackReady = canReadRadioSelector && !folderSource
+    const HANDLE trackReady = bridge && !folderSource
         ? CreateEventW(nullptr, FALSE, FALSE, transportName.c_str()) : nullptr;
     constexpr uint64_t onFootNative = 0x4C80A64DFE011982ull;
     const bool hasOnFoot = personalEnabled && nativeExists(onFootNative);
@@ -488,6 +515,7 @@ void trial() {
         : "[SpotifyPersonal] On-foot native unavailable. Manual device shortcuts only.");
     spotify_radio::PersonalRadio personal;
     spotify_radio::ReceiverTransport receiverTransport;
+    spotify_radio::VehicleActivation vehicleActivation;
     personal_radio_input::Input personalInput;
     auto previousDevice = spotify_radio::FootMode::Off;
     auto previousIntent = spotify_radio::DeviceTransport::Idle;
@@ -611,17 +639,27 @@ void trial() {
                 previousPortableVolume = portableVolume;
             }
         }
+        bool vehiclePlay=false;
         if (!paused) {
             const bool vehicleListening = !headgearMuted &&
                 (vehicleAudio || (seated && selected && sample.spotifyReceiver && !receiverOff));
             const bool switchedOff = seated && receiverOff && (selected || sample.spotifyReceiver || index == noStation);
             const bool otherStation = index < stockCount && !selected;
             const bool stationChanging = retuning || otherStation;
+            const bool vehicleOn=seated && selected && sample.spotifyReceiver &&
+                sample.receiverAllowed && !receiverOff && !powerSuppressed;
+            // Do not mistake an unavailable power sample or retuning for off.
+            const bool vehicleOff=seated && (switchedOff || otherStation ||
+                (sample.spotifyReceiver && sample.stockCanPlay==0));
+            vehiclePlay=vehicleActivation.sample(seated,vehicleOn,vehicleOff,retuning,now);
             // During an inconclusive headset tuner sample retain the receiver,
             // but keep its game audio muted until our station is confirmed.
             const bool personalListening = device != FootMode::Off && (!headgearMuted || !stationChanging);
+            const bool headgearListening = personalListening && device == FootMode::Headgear &&
+                ((selected && !retuning && !headgearMuted) ||
+                 receiverTransport.current() == spotify_radio::DeviceTransport::HeadgearListening);
             receiverTransport.step(vehicleListening || personalListening,
-                !stationChanging && (switchedOff || personal.poweredOff()), GetTickCount64());
+                !stationChanging && (switchedOff || personal.poweredOff()), GetTickCount64(), headgearListening);
         }
         if (powerSuppressed && !lastPowerSuppressed) {
             logLine(seated ? "[RadioSpatial] Stock vehicle radio predicate blocked cabin playback."
@@ -665,7 +703,9 @@ void trial() {
             gameplay && selectorUiAvailable;
         metadata_preview::watchSelector.store(watchSelector, std::memory_order_relaxed);
         if (!watchSelector) metadata_preview::selectorLayoutAt.store(0, std::memory_order_relaxed);
-        const bool trackContext = canReadRadioSelector && selected && gameplay && bridge;
+        const bool portableSelected = personalActive && device == FootMode::Portable && index == noStation;
+        const bool trackContext = canReadRadioSelector && (selected || portableSelected) && gameplay && bridge &&
+            !receiverOff && !headgearMuted && !retuning && selectorUiAvailable;
         const auto ownSelectorOpen = [&] {
             return trackContext && metadata_preview::selectorOwnLabel.load(std::memory_order_relaxed) &&
                 !spatialPaused(*spatial) && pause_signal::selectorOpen(base);
@@ -681,29 +721,93 @@ void trial() {
             InterlockedExchange(&bridge->selected, listening ? 1 : 0);
             InterlockedExchange64(&bridge->tick, static_cast<LONG64>(GetTickCount64()));
             const auto intent = receiverTransport.current();
-            if (intent != previousIntent) {
-                const auto command = spotify_radio::deviceTransportWord(++deviceSerial, intent);
+            if (intent != previousIntent || vehiclePlay) {
+                const auto command = spotify_radio::deviceTransportWord(++deviceSerial, intent,vehiclePlay);
+                if(spotify_radio::deviceVehiclePlay(command)) logLine("[SpotifyControls] Confirmed vehicle radio activation: request play.");
                 InterlockedExchange(&bridge->deviceTransport, static_cast<LONG>(command));
                 previousIntent = intent;
+                if (trackReady) SetEvent(trackReady);
             }
             if (notifications.multimedia && listening && InterlockedExchange(&bridge->mediaNotice, 0))
                 showNotification("Spotify Radio: media session unavailable.");
-            if (notifications.track && listening && active) showNowPlaying(*bridge, displayedSequence);
+            if (notifications.track && listening && active) showNowPlaying(*bridge, displayedSequence, metadata_preview::stationName());
             if (!listening) displayedSequence = 0;
         }
         if (selected && !wasSelected) {
             logLine("[RadioTrial] Confirmed selection: spotify_radio.");
-            if (notifications.station) showNotification("Spotify Radio");
+            if (notifications.station) showNotification(metadata_preview::stationName());
         } else if (!selected && wasSelected) {
             logLine("[RadioTrial] Left spotify_radio.");
         }
         wasSelected = selected;
         // Sample direct input on the game thread. The remaining work keeps its 50 ms cadence.
+        const bool playbackInput=gameplay && bridge &&
+            controller_track::playbackEligible(seated,selected,device==FootMode::Headgear,
+                device==FootMode::Portable,index==noStation,audible,retuning,
+                receiverOff||headgearMuted||personal.poweredOff(),paused,cinematic);
+        const bool playSwipe=(swipesEnabled||valveSwipes)&&playbackInput;
+        const bool radialContext=trackControls.radialKeysEnabled()&&playbackInput;
         const auto nextUpdate = GetTickCount64() + 50;
+        bool firstInputSample=true;
         do {
-            const bool open = ownSelectorOpen();
-            const auto pressed = trackControls.pollTrack(pid, open);
-            if (pressed && call(indexNative) == spotifyIndex && selectedName(spotifyIndex) == spotifyKey && ownSelectorOpen()) {
+            const bool open = firstInputSample ? selector : ownSelectorOpen();
+            firstInputSample=false;
+            const auto inputNow=GetTickCount64();
+            const bool focused=(open||playSwipe||radialContext)&&personal_radio_input::foreground();
+            const int trigger=triggerInput.poll(inputNow,open&&focused&&triggersEnabled);
+            metadata_preview::nativeTrackController.store(triggerInput.connected(),std::memory_order_relaxed);
+            if(triggerInput.steamActive()&&!loggedSteam){
+                logLine("[SpotifyControls] Valve Steam Controller via host SDL3; native action glyphs follow runner prompt style.");
+                loggedSteam=true;
+            }
+            unsigned pressed=trackControls.pollTrackFocused(open&&focused,open&&focused&&triggersEnabled,triggerInput.legacyPad());
+            if(trigger)pressed|=trigger>0?2u:4u;
+            const bool swipeContext=(touch||valveSwipes)&&(open||playSwipe);
+            const bool inputAllowed=(radialContext||swipeContext)&&focused&&bridge&&
+                !spatialPaused(*spatial)&&InterlockedCompareExchange(&bridge->pauseStatus,0,0)==1;
+            const bool radialAllowed=radialContext&&inputAllowed;
+            const unsigned radial=trackControls.pollRadialFocused(radialAllowed)&6u;
+            // One shared track-command path for keyboard, controller and swipe.
+            // A competing input is discarded, not queued.
+            if(radial)pressed=pressed?6u:radial;
+            const bool allowSwipe=swipeContext&&inputAllowed;
+            const unsigned owner = allowSwipe ? (seated ? 1u : device==FootMode::Headgear ? 2u : 3u) : 0u;
+            if(owner!=touchOwner){
+                if(touch)touch->reset();
+                triggerInput.resetSteamTouch();
+                touchOwner=owner;
+            }
+            const bool swipeGate=allowSwipe&&!triggerInput.down()&&!pressed&&
+                (!lastTrackInput||inputNow-lastTrackInput>=180);
+            const int sonySwipe=touch?touch->poll(inputNow,swipeGate):0;
+            const int valveSwipe=valveSwipes?triggerInput.pollSteamTouch(inputNow,swipeGate,
+                steamSwipes,deckSwipes,steamPadMode):0;
+            const bool valveTouchAvailable=valveSwipes&&triggerInput.steamTouchAvailable(steamSwipes,deckSwipes,steamPadMode);
+            if(valveTouchAvailable&&!loggedValveTouch){
+                logLine("[SpotifyControls] Valve SDL touchpads available; shared swipe engine enabled.");
+                loggedValveTouch=true;
+            }
+            // One command across physical, virtual and Sony paths; competing
+            // gesture completions cancel rather than producing two skips.
+            const int swipe=sonySwipe&&valveSwipe?0:sonySwipe?sonySwipe:valveSwipe;
+            if(swipe)pressed|=swipe>0?2u:4u;
+            // Query the native tuner only when there is a real command to send.
+            bool currentStation=false;
+            if((pressed==2||pressed==4) && (!lastTrackInput||inputNow-lastTrackInput>=180) && focused) {
+                const auto currentIndex=call(indexNative);
+                currentStation=(currentIndex==spotifyIndex && selectedName(spotifyIndex)==spotifyKey) ||
+                    (portableSelected && currentIndex==noStation);
+            }
+            // Do not send to a music session after a native station change.
+            // The launcher must disable native D-pad swipes before startup.
+            if(swipe&&!currentStation)logLine("[SpotifyControls] Swipe rejected: custom station no longer selected.");
+            if (currentStation && personal_radio_input::foreground() &&
+                (radial?radialAllowed:swipe?allowSwipe:ownSelectorOpen())) {
+                lastTrackInput=inputNow;
+                if(radial)logLine(radial==2?"[SpotifyControls] Radial key: next.":"[SpotifyControls] Radial key: previous.");
+                if(swipe)logLine(valveSwipe?
+                    (swipe>0?"[SpotifyControls] Valve swipe left: next.":"[SpotifyControls] Valve swipe right: previous."):
+                    (swipe>0?"[SpotifyControls] Sony swipe left: next.":"[SpotifyControls] Sony swipe right: previous."));
                 if (folderSource) {
                     const HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, folderMapping.c_str());
                     if (mapping) {
@@ -727,9 +831,16 @@ void trial() {
             const auto sampledAt = GetTickCount64();
             if (sampledAt >= nextUpdate) break;
             const auto remaining = static_cast<DWORD>(nextUpdate - sampledAt);
-            scriptWait(open ? (std::min)(remaining, folder_radio::selectorInputInterval) : remaining);
+            // Radial keys are held 100–150 ms by the documented layout;
+            // the 50 ms outer sample is sufficient when no gesture reader is active.
+            // Preserve 12 ms selector/native touch sampling, including first contact.
+            const bool fastInput = folder_radio::fastTrackSampling(open,
+                allowSwipe && ((touch&&touch->hasDevices())||valveTouchAvailable));
+            scriptWait(fastInput ? (std::min)(remaining, folder_radio::selectorInputInterval) : remaining);
         } while (!radioStopping.load() && GetTickCount64() < nextUpdate);
     }
+    metadata_preview::nativeTrackController.store(false, std::memory_order_relaxed);
+    if(touch)touch->reset();
     if (trackReady) CloseHandle(trackReady);
 }
 }
@@ -743,6 +854,11 @@ void requestRadioStop() {
 }
 
 void runRadio(HMODULE module) {
+#ifdef SPOTIFY_VISE
+    logLine("[radio-build] component=vise version=" RADIO_BUILD_VERSION " buildId=" RADIO_BUILD_ID " builtUtc=" RADIO_BUILD_UTC);
+#else
+    logLine("[radio-build] component=vicehook version=" RADIO_BUILD_VERSION " buildId=" RADIO_BUILD_ID " builtUtc=" RADIO_BUILD_UTC);
+#endif
     const DWORD pid = GetCurrentProcessId();
     const auto base = reinterpret_cast<uintptr_t>(getGameBase());
     if (!supported(base) || !vehicle_position::available() || !receiverSupported(base)) {

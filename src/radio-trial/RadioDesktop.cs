@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Linq;
@@ -19,7 +20,9 @@ internal static class RadioDesktop {
     const int TrackOffset=32;
     const int ArtistOffset=224;
     const int DeviceTransportOffset=428;
-    const int DeviceListening=1, DeviceStopped=2;
+    const int DeviceListening=1, DeviceStopped=2, DeviceHeadgearListening=3;
+    const int VehiclePlayFlag=unchecked((int)0x80000000u);
+    static bool ExplicitVehiclePlay(int word) { return (word&VehiclePlayFlag)!=0 && (word&3)==DeviceListening; }
     static readonly object logLock=new object();
     static StreamWriter log;
     static CardState cardState;
@@ -65,6 +68,19 @@ internal static class RadioDesktop {
         return value.ToString();
     }
 
+    static string SourcePreferences(string mode) {
+        if (String.Equals(mode,"ytmdesktop",StringComparison.OrdinalIgnoreCase)) return "YTMDesktop";
+        if (String.Equals(mode,"applemusic",StringComparison.OrdinalIgnoreCase)) return "AppleMusic";
+        if (String.Equals(mode,"folder",StringComparison.OrdinalIgnoreCase)) return "LocalMusic";
+        if (String.Equals(mode,"external",StringComparison.OrdinalIgnoreCase)) return "External";
+        return "Spotify";
+    }
+
+    static bool AppleMusicMetadataSource(string app) {
+        return !String.IsNullOrEmpty(app) &&
+            app.StartsWith("AppleInc.AppleMusicWin_nzyj5cx40ttqa!",StringComparison.OrdinalIgnoreCase);
+    }
+
     static Func<GlobalSystemMediaTransportControlsSession,bool> SessionFilter(string folder) {
         var mode = Option(folder, "Source", "Mode", "app");
         if (String.Equals(mode, "app", StringComparison.OrdinalIgnoreCase) ||
@@ -72,6 +88,8 @@ internal static class RadioDesktop {
             return session => SpotifyMetadataSource(session.SourceAppUserModelId);
         if (String.Equals(mode, "ytmdesktop", StringComparison.OrdinalIgnoreCase))
             return session => YTMusicMetadataSource(session.SourceAppUserModelId);
+        if (String.Equals(mode,"applemusic",StringComparison.OrdinalIgnoreCase))
+            return session => AppleMusicMetadataSource(session.SourceAppUserModelId);
         if (!String.Equals(mode, "external", StringComparison.OrdinalIgnoreCase)) return session => false;
         var image = Option(folder, "Source", "ExecutablePath", "");
         var selected = Option(folder, "Source", "SessionId", "");
@@ -89,11 +107,18 @@ internal static class RadioDesktop {
     static GlobalSystemMediaTransportControlsSession UniqueSession(
         GlobalSystemMediaTransportControlsSessionManager manager,
         Func<GlobalSystemMediaTransportControlsSession,bool> filter) {
-        var candidates = manager.GetSessions().Where(filter).Take(2).ToArray();
-        return candidates.Length == 1 ? candidates[0] : null;
+        // Transport must still refuse ambiguity. Stop at the second match
+        // without allocating a LINQ iterator/array on every verification.
+        GlobalSystemMediaTransportControlsSession chosen=null;
+        foreach(var candidate in manager.GetSessions()) {
+            if(!filter(candidate))continue;
+            if(chosen!=null)return null;
+            chosen=candidate;
+        }
+        return chosen;
     }
 
-    static void Transport(GlobalSystemMediaTransportControlsSession session, int commands) {
+    static bool Transport(GlobalSystemMediaTransportControlsSession session, int commands) {
         var info = session.GetPlaybackInfo();
         Task<bool> pending = null;
         if ((commands & 1) != 0) {
@@ -102,7 +127,7 @@ internal static class RadioDesktop {
             } else if (info.Controls.IsPlayEnabled) pending = session.TryPlayAsync().AsTask();
         } else if ((commands & 2) != 0 && info.Controls.IsNextEnabled) pending = session.TrySkipNextAsync().AsTask();
         else if ((commands & 4) != 0 && info.Controls.IsPreviousEnabled) pending = session.TrySkipPreviousAsync().AsTask();
-        if (pending != null) pending.Wait(750);
+        return pending != null && pending.Wait(750) && pending.Result;
     }
 
     // The pause flag is separate from the spatial audio and radio-selection state.
@@ -138,6 +163,8 @@ internal static class RadioDesktop {
             GlobalSystemMediaTransportControlsSession owner=null;
             bool receiverOwned=false, sawPaused=false, inMenu=false, seenReceiver=false;
             int lastDevice=0, lastCommand=0;
+            ulong activationPlayUntil=0;
+            bool activationIsVehicle=false;
             var wakes=transportReady==null ? new WaitHandle[]{stop} : new WaitHandle[]{stop,transportReady};
             while (WaitHandle.WaitAny(wakes,100)!=0) {
                 int gameState=view.ReadInt32(28);
@@ -148,21 +175,37 @@ internal static class RadioDesktop {
                     if (tick==0 || tick>now || now-tick>1000) continue;
                     int device=view.ReadInt32(DeviceTransportOffset), mode=device&3;
                     bool receiverChanged=!inMenu && device!=lastDevice;
-                    if (receiverChanged) lastDevice=device;
+                    if (receiverChanged) {
+                        lastDevice=device;
+                        activationIsVehicle=ExplicitVehiclePlay(device);
+                        bool firstTune=mode==DeviceListening&&!seenReceiver&&autoPlayOnTune;
+                        activationPlayUntil=(mode==DeviceHeadgearListening||activationIsVehicle||firstTune)?now+2000:0;
+                        if(IsListening(mode))seenReceiver=true;
+                    }
                     int command=view.ReadInt32(416);
                     if (command!=lastCommand) {
                         lastCommand=command;
                         if (view.ReadInt32(420)==1 && now-tick<=400) {
+                            if ((command&1)!=0) { owner=null; activationPlayUntil=0; }
                             var chosen=UniqueSession(manager,filter);
                             if (chosen!=null) {
-                                if ((command&1)!=0) owner=null;
-                                Transport(chosen,command&7);
+                                bool track=(command&6)!=0 && (command&1)==0;
+                                if(track && (view.ReadInt32(28)!=1 || view.ReadInt32(420)!=1)) {
+                                    Note("Track command rejected: receiver or gameplay changed.");
+                                    continue;
+                                }
+                                bool accepted=Transport(chosen,command&7);
+                                if(track)Note(((command&2)!=0?"Next":"Previous")+
+                                    (accepted?" track command accepted.":" track command not confirmed."));
                                 continue;
                             }
-                        }
+                            if((command&6)!=0)Note("Track command rejected: no unique media session.");
+                        } else if((command&6)!=0) Note("Track command rejected: receiver or sample stale.");
                     }
-                    bool initialTune=receiverChanged && mode==DeviceListening && !seenReceiver;
-                    if (receiverChanged && mode==DeviceListening) seenReceiver=true;
+                    // A confirmed power-on/equip gets one explicit play attempt.
+                    // Missing sessions or controls may become available within the window.
+                    if (!IsListening(mode) || now>activationPlayUntil) activationPlayUntil=0;
+                    bool activationPlay=gameState==1 && !inMenu && activationPlayUntil!=0;
                     if (owner!=null) {
                         if (!Object.Equals(UniqueSession(manager,filter),owner)) {
                             owner=null;
@@ -172,6 +215,7 @@ internal static class RadioDesktop {
                         if (status==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused) sawPaused=true;
                         else if (sawPaused || status==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped) {
                             // Changes made through Windows give control back to the listener.
+                            if(status==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing) activationPlayUntil=0;
                             owner=null;
                             continue;
                         }
@@ -179,21 +223,27 @@ internal static class RadioDesktop {
                         bool resume=ShouldResumePause(receiverOwned,inMenu,mode,sawPaused);
                         if (resume && view.ReadInt32(DeviceTransportOffset)==device && view.ReadInt32(28)!=2) {
                             Note(ChangePlayback(owner,true) ? "Media resumed." : "Media resume not confirmed.");
+                            activationPlayUntil=0;
                             owner=null;
                         }
                         continue;
                     }
                     bool powerOff=receiverChanged && mode==DeviceStopped;
-                    if (!powerOff && !initialTune && !(entered && view.ReadInt32(420)==1)) continue;
+                    if (!powerOff && !activationPlay && !(entered && view.ReadInt32(420)==1)) continue;
                     var session=UniqueSession(manager,filter);
                     if (session==null || view.ReadInt32(DeviceTransportOffset)!=device) continue;
                     var state=session.GetPlaybackInfo().PlaybackStatus;
-                    if (initialTune && !entered) {
-                        // The existing YTMDesktop opt-in applies only to the first tune-in.
-                        if (autoPlayOnTune && (state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused ||
-                                               state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped))
-                            Note(ChangePlayback(session,true,true) ? "Tune-in: play accepted." : "Tune-in: play not confirmed.");
-                    } else if (state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing && ChangePlayback(session,false)) {
+                    if (activationPlay && !entered) {
+                        if (view.ReadInt32(28)!=1 || view.ReadInt32(DeviceTransportOffset)!=device) continue;
+                        if (state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing) activationPlayUntil=0;
+                        else if ((state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused ||
+                                  state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped) &&
+                                 session.GetPlaybackInfo().Controls.IsPlayEnabled) {
+                            activationPlayUntil=0;
+                            string reason=activationIsVehicle?"Vehicle radio on":mode==DeviceHeadgearListening?"Headphones equipped":"Tune-in";
+                            Note(reason+(ChangePlayback(session,true,true) ? ": play accepted." : ": play not confirmed."));
+                        }
+                    } else if ((powerOff||entered) && state==GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing && ChangePlayback(session,false)) {
                         owner=session;
                         receiverOwned=powerOff;
                         sawPaused=false;
@@ -210,8 +260,10 @@ internal static class RadioDesktop {
         } catch(Exception e) { Note("Media pause control unavailable: "+e.GetBaseException().Message); }
     }
 
+    static bool IsListening(int mode) { return mode==DeviceListening || mode==DeviceHeadgearListening; }
+
     static bool ShouldResumePause(bool receiverOwned, bool inMenu, int mode, bool sawPaused) {
-        return sawPaused && !inMenu && (receiverOwned ? mode==DeviceListening : mode!=DeviceStopped);
+        return sawPaused && !inMenu && (receiverOwned ? IsListening(mode) : mode!=DeviceStopped);
     }
 
     static bool SpotifyMetadataSource(string id) {
@@ -408,7 +460,8 @@ internal static class RadioDesktop {
                 string lastTitle=null, lastArtist=null;
                 byte[] artwork=null;
                 bool hadError=false, timedOut=false;
-                string previousInventory=null;
+                int previousTotal=-1, previousMatching=-1;
+                var candidates=new List<GlobalSystemMediaTransportControlsSession>(4);
                 int wake;
                 manager.SessionsChanged+=sessionsChanged;
                 try {
@@ -426,18 +479,23 @@ internal static class RadioDesktop {
                             int focus=Interlocked.Exchange(ref currentEvents,0);
                             var current=manager.GetCurrentSession();
                             var available=manager.GetSessions();
-                            var candidates=available.Where(filter).ToList();
+                            candidates.Clear();
+                            foreach(var candidate in available)if(filter(candidate))candidates.Add(candidate);
                             if(current!=null&&filter(current)&&!candidates.Contains(current))
                                 candidates.Add(current);
-                            var session=candidates.OrderByDescending(item=>SessionPriority(item,current))
-                                .ThenByDescending(SessionUpdated).ThenByDescending(item=>Object.Equals(item,observed))
-                                .FirstOrDefault();
+                            // The usual single-session case needs no WinRT playback/timeline
+                            // calls or LINQ sort. Preserve the original ranking for ambiguity.
+                            GlobalSystemMediaTransportControlsSession session=null;
+                            if(candidates.Count==1)session=candidates[0];
+                            else if(candidates.Count>1 && (ytm || sourceLabel=="Spotify"))
+                                session=candidates.OrderByDescending(item=>SessionPriority(item,current))
+                                    .ThenByDescending(SessionUpdated).ThenByDescending(item=>Object.Equals(item,observed))
+                                    .FirstOrDefault();
                             // Ranking YTMDesktop sessions here only selects read-only metadata. Transport still requires a unique player.
-                            if(!ytm && sourceLabel!="Spotify" && candidates.Count!=1)session=null;
-                            string inventory=String.Format("total={0} matching={1}", available.Count,candidates.Count);
-                            if(inventory!=previousInventory||!Object.Equals(session,observed)) {
-                                Note("GSMTC sessions "+inventory+" selected="+SessionLabel(session));
-                                previousInventory=inventory;
+                            if(available.Count!=previousTotal||candidates.Count!=previousMatching||!Object.Equals(session,observed)) {
+                                Note(String.Format("GSMTC sessions total={0} matching={1} selected={2}",
+                                    available.Count,candidates.Count,SessionLabel(session)));
+                                previousTotal=available.Count;previousMatching=candidates.Count;
                             }
                             if(!Object.Equals(session,observed)) {
                                 if(observed!=null) {
@@ -578,10 +636,16 @@ internal static class RadioDesktop {
             ytmTitle != "Track name" || ytmArtist != "Performer" ||
             !TryParseYTWindowTitle("Track name - Performer | YTMDesktop - Miniplayer", out ytmTitle, out ytmArtist) ||
             TryParseYTWindowTitle("YouTube Music - Google Chrome", out ytmTitle, out ytmArtist)) return 17;
+        if (!AppleMusicMetadataSource("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App") ||
+            AppleMusicMetadataSource("Chrome") || AppleMusicMetadataSource("AppleMusic.exe") ||
+            SourcePreferences("applemusic")!="AppleMusic" || SourcePreferences("folder")!="LocalMusic") return 26;
+        if (!ExplicitVehiclePlay(VehiclePlayFlag|DeviceListening) ||
+            ExplicitVehiclePlay(DeviceListening) || ExplicitVehiclePlay(VehiclePlayFlag|DeviceStopped)) return 27;
         if (ShouldResumePause(true,false,DeviceListening,false) ||
             ShouldResumePause(true,false,DeviceStopped,true) ||
             ShouldResumePause(true,true,DeviceListening,true) ||
             !ShouldResumePause(true,false,DeviceListening,true) ||
+            !ShouldResumePause(true,false,DeviceHeadgearListening,true) ||
             !ShouldResumePause(false,false,0,true)) return 25;
         var yt = new YTTrack();
         ytmTitle="First"; ytmArtist="A";
@@ -658,6 +722,8 @@ internal static class RadioDesktop {
                 using(var output=new StreamWriter(Path.Combine(folder,"SpotifyRadioDesktop.log"),false)) {
                     log=output;
                     output.AutoFlush=true;
+                    output.WriteLine("[radio-build] component=metadata version="+RadioBuildIdentity.Version+
+                        " buildId="+RadioBuildIdentity.Id+" builtUtc="+RadioBuildIdentity.Utc);
                     try {
                         if(!MatchesLarpLayout(folder,game.MainModule.FileName) && !MatchesViseLayout(folder,game.MainModule.FileName)) {
                             Note("Bridge rejected: SpotifyRadioMetadata.exe does not match the ViceHook or VISE directories for this runner.");
@@ -682,12 +748,12 @@ internal static class RadioDesktop {
                             var metadata=new Thread(()=>TrackWatcher(name,stop,filter,card.Enabled,
                                 String.Equals(selectedSource,"external",StringComparison.OrdinalIgnoreCase) ?
                                 Path.GetFileNameWithoutExtension(Option(folder,"Source","ExecutablePath","")) :
-                                String.Equals(selectedSource,"ytmdesktop",StringComparison.OrdinalIgnoreCase) ? "YTMDesktop" : "Spotify",
+                                String.Equals(selectedSource,"ytmdesktop",StringComparison.OrdinalIgnoreCase) ? "YTMDesktop" :
+                                 String.Equals(selectedSource,"applemusic",StringComparison.OrdinalIgnoreCase) ? "Apple Music" : "Spotify",
                                 Option(folder,"UI","MediaNotices","0")=="1"));
                             metadata.IsBackground=true;
                             metadata.Start();
-                            bool autoPlayOnTune = String.Equals(Option(folder,"Source","Mode","app"),"ytmdesktop",StringComparison.OrdinalIgnoreCase) &&
-                                Option(folder,"YTMDesktop","AutoPlayOnTune","0")=="1";
+                            bool autoPlayOnTune = Option(folder,SourcePreferences(selectedSource),"AutoPlayOnTune","0")=="1";
                             var pause=new Thread(()=>WatchGamePause(view,stop,transportReady,filter,autoPlayOnTune));
                             pause.IsBackground=true;
                             pause.Start();

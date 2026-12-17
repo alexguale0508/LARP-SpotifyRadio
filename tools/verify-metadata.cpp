@@ -429,6 +429,7 @@ void verifySourceNames() {
         {L"\ufeff[Source]\r\nMode=app\r\n", "Spotify Radio"},
         {L"\ufeff[Source]\r\nMode=ytmdesktop\r\n", "YT Music Radio"},
         {L"\ufeff[Source]\r\nMode=folder\r\n", "Local Music Radio"},
+        {L"\ufeff[Source]\r\nMode=applemusic\r\n", "Apple Music Radio"},
     };
     // English, Brazilian Portuguese, simplified Chinese, traditional Chinese,
     // French, German, Italian, Japanese, Korean, Latin American Spanish,

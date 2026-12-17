@@ -318,7 +318,7 @@ async function sourceArtwork(fixture) {
     fs.writeFileSync(texture, Buffer.concat([prefix, compressed, Buffer.alloc(pad), trailer]));
     const original = await digest(texture);
     const opts = await settings(fixture);
-    const names = {app:'SpotifyRadio.rgb',ytmdesktop:'YTMusicRadio.rgb',folder:'LocalMusicRadio.rgb'};
+    const names = {app:'SpotifyRadio.rgb',ytmdesktop:'YTMusicRadio.rgb',folder:'LocalMusicRadio.rgb',applemusic:'AppleMusicRadio.rgb'};
     opts.patchArtwork = (from, stage, mode) => prepareWkttLogo(from, path.join(project, 'assets', names[mode]), stage);
     const syntheticPatch = opts.patchResource;
     opts.patchResource = (item, stage) => item.name === resourceNames[1]
@@ -358,6 +358,13 @@ async function sourceArtwork(fixture) {
     const youtube = await check('ytmdesktop');
     await change('folder', music);
     const local = await check('folder');
+    if(fs.existsSync(path.join(project,'assets','AppleMusicRadio.rgb'))) {
+        await change('applemusic');
+        const apple=await check('applemusic');
+        assert.equal(new Set([spotify,youtube,local,apple]).size,4);
+        await change('folder',music);
+        assert.equal(await check('folder'),local);
+    }
     assert.equal(new Set([spotify, youtube, local]).size, 3);
     const priorIni = fs.readFileSync(ini());
     await runSetup('update', firstRunner(), fixture.game, opts);
@@ -645,7 +652,11 @@ else {
             const {sourceMode, musicFolder} = JSON.parse(report.stdout);
             assert.equal(sourceMode, 'app');
             assert.equal(musicFolder, fs.realpathSync(musicDir));
-            await assert.rejects(configureYtmOptions(layout, '1,1,80', () => {}), /Select YTMDesktop/);
+            await withLock(layout.root, () => configureYtmOptions(layout, '1,1,80', () => {}));
+            const spotifyStatus=JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs','status',layout.root],{encoding:'utf8'}).stdout);
+            assert.equal(spotifyStatus.ytmMasterVolume,80);
+            assert.equal(spotifyStatus.ytmAutoplay,true);
             await withLock(layout.root, () => selectSource(layout, 'ytmdesktop', undefined, () => {}));
             await withLock(layout.root, () => configureYtmPreferences(layout, true, true, () => {}));
             const ytmIni = fs.readFileSync(ini, 'utf16le');
@@ -680,6 +691,23 @@ else {
             assert.match(backToSpotify, /MasterVolume=135/);
             assert.match(backToSpotify, /RadioVolume=0\.42/);
             await withLock(layout.root, () => selectSource(layout, 'folder', undefined, () => {}));
+            await withLock(layout.root, () => configureYtmOptions(layout, '0,1,160', () => {}));
+            const localStatus=JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs','status',layout.root],{encoding:'utf8'}).stdout);
+            assert.equal(localStatus.ytmMasterVolume,160);
+            assert.equal(localStatus.ytmAutoplay,false);
+            await withLock(layout.root, () => selectSource(layout, 'applemusic', undefined, () => {}));
+            await withLock(layout.root, () => configureYtmOptions(layout, '1,0,190', () => {}));
+            const appleStatus=JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs','status',layout.root],{encoding:'utf8'}).stdout);
+            assert.equal(appleStatus.ytmMasterVolume,190);
+            assert.equal(appleStatus.ytmAutoplay,true);
+            await withLock(layout.root, () => selectSource(layout, 'app', undefined, () => {}));
+            assert.equal(JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs','status',layout.root],{encoding:'utf8'}).stdout).ytmMasterVolume,80);
+            await withLock(layout.root, () => selectSource(layout, 'folder', undefined, () => {}));
+            assert.equal(JSON.parse(spawnSync(process.execPath,
+                ['Install.mjs','status',layout.root],{encoding:'utf8'}).stdout).ytmMasterVolume,160);
             const folderIni = fs.readFileSync(ini);
             const folderText = folderIni.toString('utf16le');
             assert.match(folderText, /Mode=folder/i);

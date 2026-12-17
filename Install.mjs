@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { inflateSync } from 'node:zlib';
 import { prepareWkttLogo } from './tools/prepare-wktt-logo.mjs';
 import { reencodeChunk } from './tools/reencode-chunk.mjs';
+import { launcherPaths, planLauncherTouchpad } from './tools/launcher-touchpad.mjs';
 
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
 import { SetupTransaction, assertUnredirectedPaths, withLock, readJson, digest as hash, exists, check as assert } from './tools/setup-transaction.mjs';
@@ -23,7 +24,7 @@ const stationArtwork = {
     previous: '913340f6b74602446485e6237b02117a074008d1586bc837184d1ed1bfdfc779',
     current: '979f75acce4dc7c46065b3e819d44b44b6041496deb885fdf8ec368a8fe5d512',
 };
-const artworkFiles = Object.freeze({app: 'SpotifyRadio.rgb', ytmdesktop: 'YTMusicRadio.rgb', folder: 'LocalMusicRadio.rgb'});
+const artworkFiles = Object.freeze({app: 'SpotifyRadio.rgb', ytmdesktop: 'YTMusicRadio.rgb', folder: 'LocalMusicRadio.rgb', applemusic: 'AppleMusicRadio.rgb'});
 const artworkMode = mode => Object.hasOwn(artworkFiles, mode) ? mode : 'app';
 const artworkDeferred = 'The source was saved. The shared game artwork was kept because other runners may use it.';
 const artworkChanged = 'Updated the station artwork and preserved the original backup.';
@@ -249,6 +250,9 @@ export function recoveryPolicy(layout, game, resourceList = resources) {
     const inis = layout.options.allowed.map(folder => path.join(folder, config));
     managed.push(...layout.options.allowed.flatMap(folder =>
         [legacyPlugin, plugin, visePlugin, config, ...helpers, ...logs].map(name => path.join(folder, name))));
+    const launcher = launcherPaths(layout.root);
+    const userLauncher=launcherPaths(layout.root,true);
+    managed.push(launcher.file, launcher.backup,userLauncher.file,userLauncher.backup);
     const originals = game ? gameFiles(game, resourceList) : [];
     if (game) managed.push(ownerFile(game), ...originals.map(item => item.file));
     return {managed, inis, originals};
@@ -388,6 +392,8 @@ export async function runSetup(action, layout, game, {
         const data = await storeJson(transaction, file, value, preparations);
         transaction.move(data.stage, file, hashText(data.content));
     };
+    const launcher = planLauncherTouchpad(action, root, manifest?.touchpadLauncher, transaction, preparations);
+    const verifyCommit = () => { beforeCommit(); launcher.verify(); };
     let artworkMessage = '';
     const refreshArtwork = async resourceHashes => {
         const item = targets.find(candidate => candidate.name === stationTexture);
@@ -442,7 +448,7 @@ export async function runSetup(action, layout, game, {
         const queue = await stageBinaries(transaction, targetMods, [config, ...helpers, pluginName], payload, hashes, preparations);
         const appliedMode = artworkMode(shared?.artworkMode);
         const state = {version: 2, loader, game, modsFolder: relativeMods(root, targetMods),
-            mods: hashes, patched, shared: true, artworkMode: appliedMode};
+            mods: hashes, patched, shared: true, artworkMode: appliedMode, touchpadLauncher: launcher.receipt};
         // Register staging paths before patching either large resource.
         const ownerStage = transaction.stage(sharedFile), runnerStage = transaction.stage(journal);
         await transaction.execute(async () => {
@@ -453,8 +459,8 @@ export async function runSetup(action, layout, game, {
                 {version: shared?.version ?? 1, owners: [...(shared?.owners ?? []), root], patched, artworkMode: appliedMode});
             await stageJson(transaction, runnerStage, journal, state);
             for (const prepare of preparations) await prepare();
-        }, beforeCommit);
-        return 'Installed Spotify Radio.' + artworkMessage +
+        }, verifyCommit);
+        return 'Installed Spotify Radio.' + artworkMessage + launcher.message +
             (appliedMode !== 'app' ? '\n' + artworkDeferred : '');
     }
     const owners = shared?.owners ?? [];
@@ -473,6 +479,7 @@ export async function runSetup(action, layout, game, {
     if (action === 'update') {
         const migrating = !sameLoader;
         const replaced = {...manifest, loader, modsFolder: relativeMods(root, targetMods), mods: {...manifest.mods}};
+        replaced.touchpadLauncher = launcher.receipt;
         delete replaced.mods[installedPlugin];
         for (const file of [legacyPlugin, plugin, visePlugin])
             if (file !== installedPlugin) assert(!exists(path.join(mods, file)), 'Another Spotify Radio adapter already exists: ' + file);
@@ -544,7 +551,7 @@ export async function runSetup(action, layout, game, {
                 await stageJson(transaction, artworkRunnerStage, journal, replaced);
             }
         }, () => {
-            beforeCommit();
+            verifyCommit();
             iniMigration?.verify();
             if (switchArtwork) assert(fs.readFileSync(sourceIni).equals(savedSource.original),
                 'SpotifyRadio.ini changed while preparing the station artwork. Try again.');
@@ -553,7 +560,7 @@ export async function runSetup(action, layout, game, {
         const registration = recoveringOwners
             ? '\nRecovered this runner registration. Shared resources and backups were kept because other owners may exist.' : '';
         const backup = iniMigration?.backup ? '\n' + iniBackupPrefix + iniMigration.backup : '';
-        return updated + registration + backup + artworkMessage;
+        return updated + registration + backup + artworkMessage + launcher.message;
     }
     assert(game, 'Select a valid game resources folder.');
     const keep = owners.filter(owner => key(owner) !== key(root));
@@ -584,9 +591,9 @@ export async function runSetup(action, layout, game, {
     transaction.move(journal, transaction.hold(journal), await hash(journal));
     await transaction.execute(async () => {
         for (const prepare of preparations) await prepare();
-    }, beforeCommit);
-    if (cannotRestore) return 'Uninstalled this runner only. Shared resources and backups were kept because ownership or original backups could not be verified.';
-    return keep.length ? 'Uninstalled. The game patch is still used by another runner.' : 'Uninstalled. Restored both original game resources.';
+    }, verifyCommit);
+    if (cannotRestore) return 'Uninstalled this runner only. Shared resources and backups were kept because ownership or original backups could not be verified.' + launcher.message;
+    return (keep.length ? 'Uninstalled. The game patch is still used by another runner.' : 'Uninstalled. Restored both original game resources.') + launcher.message;
 }
 
 async function stageBinaries(transaction, mods, names, payload, hashes, preparations) {
@@ -678,7 +685,7 @@ export async function configureSource(layout, mode, folder, beforeCommit = () =>
 } = {}) {
     assert(!layout.pending, 'Recover the previous setup operation first.');
     assert(layout.manifest, 'Install Spotify Radio first.');
-    assert(mode === 'app' || mode === 'folder' || mode === 'ytmdesktop', 'Choose Spotify, local music or YTMDesktop.');
+    assert(Object.hasOwn(artworkFiles, mode), 'Choose Spotify, local music, YTMDesktop or Apple Music.');
     assert(folder == null || mode === 'folder', 'A music folder can only be selected in local music mode.');
     verifyLayout(layout);
     const ini = path.join(layout.mods, config);
@@ -765,22 +772,45 @@ export async function configureMusicFolder(layout, folder, beforeCommit, options
     return configureSource(layout, 'folder', folder, beforeCommit, options);
 }
 
+// Keep the legacy exported command name for compatibility with scripts.
+function sourcePreferences(mode) {
+    return ({app:'Spotify',folder:'LocalMusic',ytmdesktop:'YTMDesktop',applemusic:'AppleMusic',external:'External'})[mode] ?? null;
+}
+function sectionStart(lines,name) {
+    return lines.findIndex(line=>line.trim().toLowerCase()==='['+name.toLowerCase()+']');
+}
+function sectionValues(lines,name) {
+    const start=sectionStart(lines,name);
+    if(start<0)return [];
+    let end=start+1;
+    while(end<lines.length&&!/^\s*\[/.test(lines[end]))++end;
+    return lines.slice(start+1,end);
+}
+function numericPreference(values,key,fallback,min,max) {
+    const raw=values.find(line=>new RegExp('^\\s*'+key+'\\s*=','i').test(line))
+        ?.replace(/^[^=]*=/,'').split(';',1)[0].trim().replace(/^(['"])(.*)\1$/,'$2');
+    if(!raw||! /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw))return fallback;
+    const number=Number(raw);
+    return Number.isFinite(number)?Math.min(max,Math.max(min,number)):fallback;
+}
+
 export async function configureYtmPreferences(layout, autoplay, popups, beforeCommit = () => requireStopped(layout.root), masterVolume = null) {
     assert(!layout.pending, 'Recover the previous setup operation first.');
     assert(layout.manifest, 'Install Spotify Radio first.');
     verifyLayout(layout);
     const ini = path.join(layout.mods, config);
     const settings = readSourceSettings(ini);
-    assert(settings.mode === 'ytmdesktop', 'Select YTMDesktop before changing its preferences.');
+    const preferenceSection=sourcePreferences(settings.mode);
+    assert(preferenceSection, 'Select a supported radio source before changing preferences.');
     const {original, lines, eol} = settings;
     const values = {AutoPlayOnTune: autoplay ? '1' : '0', Popups: popups ? '1' : '0'};
     if (masterVolume != null) {
-        assert(Number.isInteger(masterVolume) && masterVolume >= 0 && masterVolume <= 200, 'YTMDesktop master volume must be between 0 and 200 percent.');
+        assert(Number.isInteger(masterVolume) && masterVolume >= 0 && masterVolume <= 200, 'Volume Booster must be between 0 and 200 percent.');
         values.MasterVolume = String(masterVolume);
     }
-    const start = lines.findIndex(line => /^\s*\[YTMDesktop\]\s*$/i.test(line));
+    const start = sectionStart(lines,preferenceSection);
     if (start < 0) {
-        lines.push('', '[YTMDesktop]', ...Object.entries(values).map(([key, value]) => `${key}=${value}`));
+        lines.push('', '['+preferenceSection+']', ...Object.entries(values).map(([key, value]) => `${key}=${value}`));
     } else {
         let end = start + 1;
         while (end < lines.length && !/^\s*\[/.test(lines[end])) ++end;
@@ -797,7 +827,7 @@ export async function configureYtmPreferences(layout, autoplay, popups, beforeCo
     transaction.move(stage, ini, hashText(updated));
     await transaction.execute(() => fs.writeFileSync(stage, updated, {flag: 'wx'}), () => {
         beforeCommit();
-        assert(fs.readFileSync(ini).equals(original), 'SpotifyRadio.ini changed while saving YTMDesktop preferences.');
+        assert(fs.readFileSync(ini).equals(original), 'SpotifyRadio.ini changed while saving source preferences.');
     });
 }
 
@@ -829,18 +859,15 @@ async function main() {
                 const settings = readSourceSettings(ini);
                 sourceMode = settings.mode;
                 musicFolder = existingMusicFolder(settings.folder);
-                const section = settings.lines.findIndex(line => /^\s*\[YTMDesktop\]\s*$/i.test(line));
-                const end = section < 0 ? section : settings.lines.findIndex((line, i) => i > section && /^\s*\[/.test(line));
-                const values = section < 0 ? [] : settings.lines.slice(section + 1, end < 0 ? undefined : end);
-                const enabled = key => values.some(line => new RegExp(`^\\s*${key}\\s*=\\s*1\\s*(?:;.*)?$`, 'i').test(line));
-                ytmAutoplay = enabled('AutoPlayOnTune');
-                ytmPopups = enabled('Popups');
-                const master = values.find(line => /^\s*MasterVolume\s*=/i.test(line))
-                    ?.replace(/^[^=]*=/, '').split(';', 1)[0].trim().replace(/^(['"])(.*)\1$/, '$2');
-                if (master && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(master)) {
-                    const parsedMaster = Number(master);
-                    if (Number.isFinite(parsedMaster)) ytmMasterVolume = Math.round(Math.min(200, Math.max(0, parsedMaster)));
-                }
+                const values=sectionValues(settings.lines,sourcePreferences(sourceMode)??'Spotify');
+                const ui=sectionValues(settings.lines,'UI');
+                const legacyPopups=numericPreference(ui,'TrackNotifications',
+                    numericPreference(ui,'ShowInGameNotifications',0,0,1),0,1);
+                ytmAutoplay=numericPreference(values,'AutoPlayOnTune',sourceMode==='folder'?1:0,0,1)===1;
+                ytmPopups=numericPreference(values,'Popups',legacyPopups,0,1)===1;
+                const legacyVolume=sourceMode==='ytmdesktop'?100:
+                    100*numericPreference(sectionValues(settings.lines,'Spatial'),'RadioVolume',1,0,1);
+                ytmMasterVolume=Math.round(numericPreference(values,'MasterVolume',legacyVolume,0,200));
             } catch { sourceMode = null; }
         }
         let artworkOwnershipIncomplete = false;
@@ -888,7 +915,7 @@ async function main() {
         const sourceChange = action === 'folder' || action === 'source';
         if (action === 'ytm-options') {
             await configureYtmOptions(current, gameArg);
-            console.log('YTMDesktop preferences saved.');
+            console.log('Radio source preferences saved.');
             return;
         }
         const target = current.pending || current.manifest?.game ||
@@ -948,7 +975,8 @@ async function main() {
                     ? await configureMusicFolder(layout, gameArg, undefined, options)
                     : await configureSource(layout, gameArg, undefined, undefined, options);
                 if (selected) console.log(selected);
-                else console.log(gameArg === 'ytmdesktop' ? 'YTMDesktop selected.' : 'Spotify desktop selected.');
+                else console.log(gameArg === 'ytmdesktop' ? 'YTMDesktop selected.' :
+                    gameArg === 'applemusic' ? 'Apple Music selected.' : 'Spotify desktop selected.');
                 for (const message of artwork) console.log(message);
                 return;
             }

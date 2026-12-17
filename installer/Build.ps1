@@ -1,6 +1,6 @@
 param(
     [string]$StableSource = "$PSScriptRoot/..",
-    [string]$Node = (Get-Command node.exe).Source,
+    [string]$Node,
     [string]$TestTempRoot = $PSScriptRoot,
     [ValidatePattern('^[a-zA-Z0-9][a-zA-Z0-9._-]*\.exe$')]
     [string]$OutputName = 'SpotifyRadioSetup.exe',
@@ -8,12 +8,9 @@ param(
     [string]$PreserveReleaseBinaries
 )
 $ErrorActionPreference = 'Stop'
-$record = (Get-Content -LiteralPath "$PSScriptRoot/third-party/Node-runtime.txt" -Raw).Trim() -split ' '
-if ((Get-FileHash -LiteralPath $Node).Hash -ne $record[1]) { throw 'Node binary does not match the verified runtime.' }
-$signature = Get-AuthenticodeSignature -FilePath $Node
-if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|,\s*)CN=OpenJS Foundation(,|$)') {
-    throw 'The bundled runtime must carry a valid OpenJS Foundation signature.'
-}
+. (Join-Path $PSScriptRoot 'Get-NodeRuntime.ps1')
+$Node = Resolve-VerifiedNodeRuntime -InstallerRoot $PSScriptRoot -RequestedNode $Node
+if ($PreserveReleaseBinaries) { throw 'Rebuild all alpha components; preserved release binaries are incompatible.' }
 if ($PreserveReleaseBinaries) {
     if ($VerifyAudio) { throw 'Run audio verification independently when preserving published binaries.' }
     $preserved = (Resolve-Path -LiteralPath $PreserveReleaseBinaries).Path
@@ -34,6 +31,17 @@ $build = Join-Path $PSScriptRoot ('build-' + [Guid]::NewGuid().ToString('N'))
 $payload = Join-Path $build 'payload'
 $null = New-Item -ItemType Directory -Path "$payload/engine","$PSScriptRoot/dist" -Force
 $sourceRoot = (Resolve-Path -LiteralPath $StableSource).Path
+# Fail early on malformed JavaScript, before any launcher or installer tests.
+foreach ($script in 'Install.mjs','tools/launcher-touchpad.mjs','tools/verify-launcher-touchpad.mjs','tools/verify-setup.mjs','installer/src/audio-setup.mjs') {
+    & $Node --check (Join-Path $sourceRoot $script)
+    if ($LASTEXITCODE -ne 0) { throw "JavaScript syntax check failed: $script" }
+}
+& $Node (Join-Path $sourceRoot 'tools/verify-launcher-touchpad.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Launcher touchpad regression tests failed.' }
+& $Node (Join-Path $sourceRoot 'tools/verify-diagnostic-version.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'Diagnostic version regression tests failed.' }
+& $Node (Join-Path $sourceRoot 'tools/compare-audio-diagnostics.mjs') --self-test
+if ($LASTEXITCODE -ne 0) { throw 'Audio diagnostic comparison tests failed.' }
 if (!$PreserveReleaseBinaries) {
     Push-Location $sourceRoot
     try {
@@ -46,12 +54,16 @@ foreach ($item in 'Install.mjs','README.txt','INSTALL.txt','CREDITS.md','LICENSE
     Copy-Item -LiteralPath (Join-Path $sourceRoot $item) -Destination "$payload/engine"
 }
 $null = New-Item -ItemType Directory -Path "$payload/engine/tools"
-foreach ($item in 'setup-transaction.mjs','prepare-wktt-logo.mjs','reencode-chunk.mjs') {
+foreach ($item in 'setup-transaction.mjs','prepare-wktt-logo.mjs','reencode-chunk.mjs','launcher-touchpad.mjs') {
     Copy-Item -LiteralPath (Join-Path $sourceRoot "tools/$item") -Destination "$payload/engine/tools"
 }
 $assets = Join-Path $sourceRoot 'assets'
+& (Join-Path $sourceRoot 'tools/Make-AppleMusicArtwork.ps1') -AssetDirectory $assets
+if ((Get-Item -LiteralPath (Join-Path $assets 'AppleMusicRadio.rgb')).Length -ne 196608) {
+    throw 'Apple Music artwork RGB tile has the wrong size.'
+}
 $null = New-Item -ItemType Directory -Path "$payload/engine/assets"
-foreach ($file in 'SpotifyRadio.rgb','YTMusicRadio.rgb','LocalMusicRadio.rgb') {
+foreach ($file in 'SpotifyRadio.rgb','YTMusicRadio.rgb','LocalMusicRadio.rgb','AppleMusicRadio.rgb') {
     Copy-Item -LiteralPath (Join-Path $assets $file) -Destination "$payload/engine/assets"
 }
 $null = New-Item -ItemType Directory -Path "$payload/engine/mods"
@@ -61,6 +73,11 @@ foreach ($item in 'zSpotifyRadioTrial.dll','SpotifyRadioVise.asi','SpotifySpatia
 }
 Copy-Item -LiteralPath (Join-Path $sourceRoot 'config/SpotifyRadio.ini') -Destination "$payload/engine/mods"
 Copy-Item -LiteralPath $Node -Destination "$payload/node.exe"
+$runtimeRecord = (Get-Content -LiteralPath "$PSScriptRoot/third-party/Node-runtime.txt" -Raw).Trim() -split '\s+'
+if ((Get-FileHash -LiteralPath "$payload/node.exe" -Algorithm SHA256).Hash -ne $runtimeRecord[1]) {
+    throw 'The staged private Node.js runtime does not match the pinned SHA-256.'
+}
+Write-Host 'Verified Node.js runtime included in the installer payload.'
 Copy-Item -LiteralPath "$PSScriptRoot/third-party/NODE-LICENSE.txt" -Destination "$payload/NODE-LICENSE.txt"
 Copy-Item -LiteralPath "$PSScriptRoot/src/audio-setup.mjs" -Destination "$payload/engine/audio-setup.mjs"
 $build = (Resolve-Path -LiteralPath $build).Path

@@ -106,6 +106,25 @@ int wmain(int argc, wchar_t** argv) {
     buttons = XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_A;
     assert(customPoll(false) == 1); // configured play/pause still uses its modifier
 
+    // One sampled focus state can be shared without changing hold semantics.
+    folder_radio::ControlInput shared(argv[1]);
+    assert(shared.pollTrackFocused(true,true,0)==0);
+    keys.fill(0);
+    assert(shared.pollTrackFocused(true,true,0)==0);
+    keys['J']=static_cast<SHORT>(0x8000);
+    assert(shared.pollTrackFocused(true,true,0)==4);
+    assert(shared.pollTrackFocused(true,true,0)==0);
+    assert(shared.pollTrackFocused(false,true,0)==0);
+    assert(shared.pollTrackFocused(true,true,0)==0);
+    keys.fill(0);
+    assert(shared.pollRadialFocused(true)==0);
+    keys[VK_NUMPAD3]=static_cast<SHORT>(0x8000);
+    assert(shared.pollRadialFocused(true)==2);
+    assert(shared.pollRadialFocused(true)==0);
+    assert(shared.pollRadialFocused(false)==0);
+    assert(shared.pollRadialFocused(true)==0);
+    keys.fill(0);
+
     volatile LONG word = 0;
     folder_radio::publishDesktopCommand(word, 2);
     assert(word == (1 << 7 | 2));

@@ -10,11 +10,43 @@ namespace spotify_radio {
 enum class FootMode { Off, Headgear, Portable };
 enum class PortableStation { Unknown, Ours, Other };
 enum class PowerPrompt { Unknown, TurnOn, TurnOff };
-enum class DeviceTransport : uint32_t { Idle, Listening, Stopped };
-
-inline uint32_t deviceTransportWord(uint32_t serial, DeviceTransport mode) {
-    return (serial << 2) | static_cast<uint32_t>(mode);
+enum class DeviceTransport : uint32_t { Idle, Listening, Stopped, HeadgearListening };
+inline bool deviceListening(DeviceTransport mode) {
+    return mode == DeviceTransport::Listening || mode == DeviceTransport::HeadgearListening;
 }
+
+// Low two bits retain the existing mode ABI. Bit 31 is an explicit, one-shot
+// vehicle activation request; the remaining 29 bits are the event serial.
+constexpr uint32_t vehiclePlayFlag = 0x80000000u;
+inline uint32_t deviceTransportWord(uint32_t serial, DeviceTransport mode, bool vehiclePlay=false) {
+    return ((serial & 0x1fffffffu) << 2) | static_cast<uint32_t>(mode) |
+        (vehiclePlay && mode==DeviceTransport::Listening ? vehiclePlayFlag : 0u);
+}
+inline bool deviceVehiclePlay(uint32_t word) {
+    return (word & vehiclePlayFlag) && (word & 3u)==static_cast<uint32_t>(DeviceTransport::Listening);
+}
+
+// A positive native receiver sample is necessary to start. An unknown sample
+// or retune is not a new power cycle. A stable off/other-station sample rearms.
+class VehicleActivation {
+    bool active=false, pending=false;
+    uint64_t inactiveAt=0;
+public:
+    bool sample(bool seated,bool confirmedOn,bool confirmedOff,bool retuning,uint64_t now) {
+        if(!seated){*this={};return false;}
+        if(retuning){pending=false;return false;}
+        if(confirmedOn){
+            pending=false;
+            if(active)return false;
+            active=true;
+            return true;
+        }
+        if(!confirmedOff){pending=false;return false;}
+        if(!pending){pending=true;inactiveAt=now;}
+        else if(now>=inactiveAt && now-inactiveAt>=250){active=false;}
+        return false;
+    }
+};
 
 inline DeviceTransport deviceTransportMode(uint32_t word) {
     return static_cast<DeviceTransport>(word & 3u);
@@ -259,14 +291,14 @@ private:
 
 class ReceiverTransport {
 public:
-    void step(bool listening, bool poweredOff, uint64_t now) {
+    void step(bool listening, bool poweredOff, uint64_t now, bool headgear = false) {
         if (listening) {
-            state = DeviceTransport::Listening;
+            state = headgear ? DeviceTransport::HeadgearListening : DeviceTransport::Listening;
             pendingStop = 0;
         } else if (!poweredOff) {
             pendingStop = 0;
-            if (state == DeviceTransport::Listening) state = DeviceTransport::Idle;
-        } else if (state == DeviceTransport::Listening) {
+            if (deviceListening(state)) state = DeviceTransport::Idle;
+        } else if (deviceListening(state)) {
             if (!pendingStop) pendingStop = now;
             if (now - pendingStop >= 250) {
                 state = DeviceTransport::Stopped;

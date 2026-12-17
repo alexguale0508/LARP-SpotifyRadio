@@ -17,7 +17,9 @@ Cierra el runner y reproduce una canción en Spotify de escritorio en **Este equ
 
 ## Desarrollo
 
-`Build.ps1` requiere Visual Studio con herramientas C++ x64, Windows SDK, .NET Framework y la copia oficial de Node.js que indica `third-party/Node-runtime.txt`. Verifica el SHA-256 del runtime y compila desde el árbol actual. El usuario final abre únicamente el EXE.
+Para compilar, abre `Build Installer.cmd` en la raíz del proyecto. Requiere Visual Studio con herramientas C++ x64, Windows SDK y .NET Framework. El script obtiene automáticamente la versión oficial de Node.js indicada en `third-party/Node-runtime.txt`, comprueba SHA-256 y firma digital y guarda una copia privada en `third-party/runtime/node.exe`. La primera descarga requiere Internet; las compilaciones posteriores pueden usar la copia verificada sin conexión. El usuario final abre únicamente `dist/SpotifyRadioSetup.exe`, que incluye Node.js y sus avisos de licencia. No hace falta instalar Node.js ni ejecutar comandos de PowerShell manualmente.
+
+For developers: double-click the root `Build Installer.cmd`. The script automatically provisions the pinned, verified private runtime. End users receive only `dist/SpotifyRadioSetup.exe`.
 
 `Build.ps1 -VerifyAudio` añade las pruebas de WASAPI, XAudio2 y reproducción local. `node tools/verify-setup.mjs` desde la raíz del proyecto comprueba los dos cargadores y la recuperación transaccional con recursos simulados.
 

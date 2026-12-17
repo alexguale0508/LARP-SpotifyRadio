@@ -64,8 +64,13 @@ struct LiveRegistry {
 };
 
 bool readRegistry(uintptr_t context, LiveRegistry& result) {
-    return context && read(context + 0x12e4, result.count) &&
-        read(context + 0x12e8, result.slots) && result.slots && result.count;
+    // The count and unaligned slot pointer are adjacent in this verified ABI.
+    // Copy their bytes rather than assuming C++ struct padding or alignment.
+    uint8_t header[sizeof(uint32_t)+sizeof(uintptr_t)]{};
+    if(!context || !read(context+0x12e4,header)) return false;
+    std::memcpy(&result.count,header,sizeof(result.count));
+    std::memcpy(&result.slots,header+sizeof(result.count),sizeof(result.slots));
+    return result.slots && result.count;
 }
 
 uintptr_t liveText(LiveRegistry registry, uint32_t index, uint32_t expectedName) {
@@ -87,13 +92,30 @@ struct LiveField {
 
 LiveField recoverField(LiveRegistry registry, uint32_t name) {
     // Match PR #5: the bound limits discovery scans, not verified index lookups.
-    if (registry.count > 512) return {0, UINT32_MAX, "scan-limit"};
+    if (registry.count > 4096) return {0, UINT32_MAX, "scan-limit"};
     LiveField found{};
-    for (uint32_t i = 0; i < registry.count; ++i) {
-        const auto widget = liveText(registry, i, name);
-        if (!widget) continue;
-        if (found.widget) return {0, UINT32_MAX, "ambiguous"};
-        found = {widget, i, "recovered"};
+    // Read bounded blocks of slots instead of making one kernel read per slot.
+    // Each candidate is still revalidated against the live registry before use.
+    constexpr uint32_t blockSize = 64;
+    for (uint32_t start = 0; start < registry.count; start += blockSize) {
+        uintptr_t slots[blockSize]{};
+        const auto count = (std::min)(blockSize, registry.count - start);
+        SIZE_T got = 0;
+        const auto offset = static_cast<size_t>(start) * sizeof(uintptr_t);
+        const bool bulk = offset <= UINTPTR_MAX-registry.slots &&
+            ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(registry.slots+offset),
+                slots, count*sizeof(uintptr_t), &got) && got == count*sizeof(uintptr_t);
+        for (uint32_t j=0; j<count; ++j) {
+            if (bulk) {
+                uint32_t candidate = 0;
+                if (!slots[j] || !read(slots[j]+0x134,candidate) || candidate!=name) continue;
+            }
+            const uint32_t i = start+j;
+            const auto widget = liveText(registry, i, name);
+            if (!widget) continue;
+            if (found.widget) return {0, UINT32_MAX, "ambiguous"};
+            found = {widget, i, "recovered"};
+        }
     }
     return found;
 }
@@ -147,10 +169,19 @@ void singleLine(char (&song)[textCapacity], const char* performer) {
     song[titleBytes + 3 + artistBytes] = 0;
 }
 
+void composeTrackTitle(char (&value)[textCapacity], const TrackMetadata& track, bool single, bool hints) {
+    std::memcpy(value, track.title, textCapacity);
+    if (single) {
+        if (!native_track_prompt::hasArtistSuffix(value, track.artist)) singleLine(value, track.artist);
+    } else native_track_prompt::separateArtist(value, track.artist);
+    native_track_prompt::prepend(value, hints);
+}
+
 struct LayoutCheck {
     LONG sequence = 0;
     uint32_t label = UINT32_MAX, title = UINT32_MAX, artist = UINT32_MAX;
     bool single = false;
+    bool hints = false;
 };
 
 bool stillCurrent(uintptr_t context, LiveField label, LiveField field, uint32_t name) {
@@ -203,11 +234,11 @@ void refreshTrack(uintptr_t context, const DesktopBridge* bridge, LONG sequence,
         selectorLayoutAt.store(GetTickCount64(), std::memory_order_release);
     portable_ui::observeLayout(GetTickCount64());
     const auto title = resolveField(registry, titleIndex.load(std::memory_order_relaxed), songTitle);
-    auto artist = resolveField(registry, artistIndex.load(std::memory_order_relaxed), artistName);
     if (!title.widget) {
-        traceLayout(TracePoint::MissingTitle, sequence, "title unresolved", registry, label, title, artist);
+        traceLayout(TracePoint::MissingTitle, sequence, "title unresolved", registry, label, title);
         return;
     }
+    auto artist = resolveField(registry, artistIndex.load(std::memory_order_relaxed), artistName);
     const bool single = !artist.widget && !std::strcmp(artist.status, "missing");
     if (!artist.widget && !single) {
         traceLayout(TracePoint::MissingArtist, sequence, "artist lookup inconclusive", registry, label, title, artist);
@@ -232,14 +263,19 @@ void refreshTrack(uintptr_t context, const DesktopBridge* bridge, LONG sequence,
         return;
     }
     char titleValue[textCapacity]{};
-    std::memcpy(titleValue, track->title, textCapacity);
-    if (single) singleLine(titleValue, track->artist);
-    if (compareText(title.widget, titleValue) == TextMatch::Unavailable ||
-        (artist.widget && compareText(artist.widget, track->artist) == TextMatch::Unavailable)) {
+    const bool hints = nativeTrackHints.load(std::memory_order_relaxed) &&
+        nativeTrackController.load(std::memory_order_relaxed) && watchSelector.load(std::memory_order_relaxed);
+    composeTrackTitle(titleValue, *track, single, hints);
+    const auto titleMatch = compareText(title.widget, titleValue);
+    auto artistMatch = artist.widget ? compareText(artist.widget, track->artist) : TextMatch::Equal;
+    if (titleMatch == TextMatch::Unavailable || artistMatch == TextMatch::Unavailable) {
         traceLayout(TracePoint::TextStorage, sequence, "text buffer unreadable", registry, label, title, artist);
         return;
     }
-    const int titleResult = bindChangedField(context, label, title, songTitle, titleValue);
+    // Already-correct fields require no additional live registry lookup or setter.
+    // Changed fields still go through all of bindChangedField's identity checks.
+    const int titleResult = titleMatch == TextMatch::Different
+        ? bindChangedField(context, label, title, songTitle, titleValue) : 0;
     if (titleResult) {
         // The native setter can rebuild the wheel. Re-resolve the second field
         // and let the next layout retry if the identity or field shape changed.
@@ -254,14 +290,17 @@ void refreshTrack(uintptr_t context, const DesktopBridge* bridge, LONG sequence,
                 label, title, artist);
             return;
         }
+        // The first setter may have replaced the artist object or its text.
+        artistMatch = artist.widget ? compareText(artist.widget, track->artist) : TextMatch::Equal;
+        if (artistMatch == TextMatch::Unavailable) return;
     }
     if (bridge->sequence != sequence || receiverOff.load(std::memory_order_relaxed)) {
         traceLayout(TracePoint::Metadata, sequence, "bridge or receiver changed before artist binding");
         return;
     }
-    const int artistResult = artist.widget
+    const int artistResult = artist.widget && artistMatch == TextMatch::Different
         ? bindChangedField(context, label, artist, artistName, track->artist) : 0;
-    check = {sequence, label.index, title.index, artist.index, single};
+    check = {sequence, label.index, title.index, artist.index, single, hints};
     char detail[100]{};
     std::snprintf(detail, sizeof(detail), "Text/RawText title=%d artist=%d single=%d", titleResult, artistResult, single);
     traceLayout(TracePoint::Rebind, sequence, detail, registry, label, title, artist);
@@ -335,8 +374,7 @@ void layoutPass(uintptr_t context) {
     const auto title = liveText(registry, check.title, songTitle);
     const auto artist = check.single ? uintptr_t{} : liveText(registry, check.artist, artistName);
     char expectedTitle[textCapacity]{};
-    std::memcpy(expectedTitle, track->title, textCapacity);
-    if (check.single) singleLine(expectedTitle, track->artist);
+    composeTrackTitle(expectedTitle, *track, check.single, check.hints);
     const int titleVisible = title ? int(rawEquals(title, expectedTitle)) : -1;
     const int artistVisible = check.single ? -1 : artist ? int(rawEquals(artist, track->artist)) : -1;
     static thread_local LONG lastVisibleSequence = 0;

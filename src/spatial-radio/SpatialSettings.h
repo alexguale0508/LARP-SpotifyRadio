@@ -21,28 +21,26 @@ inline float profileNumber(const wchar_t* file, const wchar_t* section, const wc
 }
 
 struct RadioVolumeSetting {
-    explicit RadioVolumeSetting(AudioSource::Mode mode) : percent(mode == AudioSource::Mode::YTMusicDesktop) {}
+    explicit RadioVolumeSetting(AudioSource::Mode mode) : source(mode) {}
 
     float read(const wchar_t* ini) const {
-        const float units = percent ? 100.0f : 1.0f;
-        return profileNumber(ini, section(), key(), units, 0.0f, units * limit()) / units;
+        // Keep existing YTMDesktop percent settings and migrate other sources
+        // lazily: their previous shared linear gain remains the fallback.
+        const float fallback = source == AudioSource::Mode::YTMusicDesktop ? 100.0f :
+            100.0f * profileNumber(ini,L"Spatial",L"RadioVolume",1.0f,0.0f,1.0f);
+        return profileNumber(ini,AudioSource::preferences(source),L"MasterVolume",fallback,0.0f,200.0f)/100.0f;
     }
-
     void adjust(const wchar_t* ini, float change, std::atomic<float>& volume) const {
         const float previous = volume.load(std::memory_order_relaxed);
-        const float next = std::clamp(previous + change, 0.0f, limit());
+        const float next = std::clamp(previous + change, 0.0f, 2.0f);
         if (next == previous) return;
         wchar_t value[16]{};
-        swprintf_s(value, percent ? L"%.0f" : L"%.2f", percent ? next * 100.0f : next);
-        if (WritePrivateProfileStringW(section(), key(), value, ini))
-            volume.store(read(ini), std::memory_order_relaxed);
+        swprintf_s(value,L"%.0f",next*100.0f);
+        if (WritePrivateProfileStringW(AudioSource::preferences(source),L"MasterVolume",value,ini))
+            volume.store(read(ini),std::memory_order_relaxed);
     }
-
 private:
-    const wchar_t* section() const { return percent ? L"YTMDesktop" : L"Spatial"; }
-    const wchar_t* key() const { return percent ? L"MasterVolume" : L"RadioVolume"; }
-    float limit() const { return percent ? 2.0f : 1.0f; }
-    bool percent;
+    AudioSource::Mode source;
 };
 
 struct SpatialSettings {

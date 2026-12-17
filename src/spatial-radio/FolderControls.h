@@ -1,6 +1,7 @@
 #pragma once
 #include <Xinput.h>
 #include "FolderBridge.h"
+#include "RadialKeys.h"
 
 namespace folder_radio {
 inline constexpr DWORD selectorInputInterval = 12; // Shorter sampling only inside the active radio selector.
@@ -31,14 +32,38 @@ struct ControlInput {
             keys[i] = setting(keyNames[i], defaults[i], 254);
             buttons[i] = setting(padNames[i], 0, 65535);
         }
+        radialEnabled = setting(L"SteamRadialKeys",1,1)!=0;
+        constexpr const wchar_t* radialNames[]{L"RadialPlayPauseKey",L"RadialNextKey",L"RadialPreviousKey",L"RadialVolumeUpKey",L"RadialVolumeDownKey"};
+        constexpr UINT radialDefaults[]{VK_NUMPAD2,VK_NUMPAD3,VK_NUMPAD1,VK_MULTIPLY,VK_DIVIDE};
+        for(size_t i=0;i<radialKeys.size();++i) radialKeys[i]=setting(radialNames[i],radialDefaults[i],254);
+        // Ambiguous duplicates are disabled instead of issuing multiple actions.
+        const auto configured=radialKeys;
+        for(size_t i=0;i<configured.size();++i)for(size_t j=0;j<configured.size();++j)
+            if(i!=j&&configured[i]&&configured[i]==configured[j])radialKeys[i]=0;
         radioNextPad = setting(L"RadioNextPad", buttons[1] ? buttons[1] : XINPUT_GAMEPAD_B, 65535);
         radioPreviousPad = setting(L"RadioPreviousPad", buttons[2] ? buttons[2] : XINPUT_GAMEPAD_X, 65535);
     }
 
     bool isEnabled() const { return enabled; }
+    bool radialKeysEnabled()const{return enabled&&radialEnabled;}
+    // Use one foreground snapshot per input sample. Callers still perform
+    // live receiver/focus checks before dispatching a game-thread command.
+    static bool hasFocus(DWORD pid) { return foreground(pid); }
+    unsigned pollRadial(DWORD pid,bool eligible){
+        return pollRadialFocused(eligible&&radialKeysEnabled()&&foreground(pid));
+    }
+    unsigned pollRadialFocused(bool eligible){
+        if(!radialKeysEnabled()||!eligible)return radialEdge.sample(0,false);
+        unsigned active=0;
+        for(size_t i=0;i<radialKeys.size();++i)if(down(radialKeys[i]))active|=1u<<i;
+        return radialEdge.sample(active,true);
+    }
 
     unsigned pollLegacy(DWORD pid, bool selected) {
-        if (!enabled || !foreground(pid)) { ready = false; return 0; }
+        return pollLegacyFocused(enabled&&foreground(pid),selected);
+    }
+    unsigned pollLegacyFocused(bool focused,bool selected) {
+        if (!enabled || !focused) { ready = false; return 0; }
         const bool chord = down(VK_CONTROL) && down(VK_MENU);
         const WORD rawPad = modifier ? currentPad() : 0;
         const WORD pad = held(rawPad, modifier) ? rawPad : 0;
@@ -51,12 +76,15 @@ struct ControlInput {
         return pressed;
     }
 
-    unsigned pollTrack(DWORD pid, bool selectorOpen) {
-        if (!enabled || !selectorOpen || !foreground(pid)) {
+    unsigned pollTrack(DWORD pid, bool selectorOpen, bool padSampled=false, WORD sampledPad=0) {
+        return pollTrackFocused(selectorOpen&&enabled&&foreground(pid),padSampled,sampledPad);
+    }
+    unsigned pollTrackFocused(bool selectorFocused, bool padSampled=false, WORD sampledPad=0) {
+        if (!enabled || !selectorFocused) {
             selectorReady = false;
             return 0;
         }
-        const WORD pad = radioNextPad || radioPreviousPad ? currentPad() : 0;
+        const WORD pad = radioNextPad || radioPreviousPad ? (padSampled ? sampledPad : currentPad()) : 0;
         unsigned track = 0;
         if (down(keys[1]) || held(pad, radioNextPad)) track |= 2;
         if (down(keys[2]) || held(pad, radioPreviousPad)) track |= 4;
@@ -83,7 +111,9 @@ private:
         return 0;
     }
 
-    std::array<UINT, 5> keys{}, buttons{};
+    std::array<UINT, 5> keys{}, buttons{},radialKeys{};
+    RadialKeyEdge radialEdge;
+    bool radialEnabled=false;
     UINT modifier = 0, radioNextPad = 0, radioPreviousPad = 0;
     unsigned previous = 0, previousTrack = 0;
     bool enabled = false, ready = false, selectorReady = false;

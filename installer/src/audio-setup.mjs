@@ -23,16 +23,21 @@ function tail(file) {
     }
 }
 
+// The GUI supplies its compiled version and exact executable digest on export.
+// CLI diagnostics without a GUI build identity report null rather than a stale version.
 export function diagnosticReport({snapshot, spatial, metadata, viceHook, loader, installed, viceHookPresent}) {
+    const version = process.env.SPOTIFY_RADIO_SETUP_VERSION ?? '';
+    const buildHash = process.env.SPOTIFY_RADIO_SETUP_SHA256 ?? '';
     const matches = (text, pattern) => [...text.matchAll(pattern)].length;
     const route = /^Route (?:spotify|source)=([0-9]) devices=([0-9]{1,4}) alternatives=([0-9]{1,4}) (?:spotifyOnSink|sourceOnSink)=([01]) (?:otherSpotify|otherSource)=([01])$/m.exec(snapshot);
     const check = /^AudioCheck status=([0-9]{1,3}) hr=([0-9a-f]{8}) played=([0-9]{1,16})$/mi.exec(snapshot);
-    const playback = [...spatial.matchAll(/^(?:Spotify|YTMDesktop|external player) WASAPI -> XAudio2: hr=([0-9a-f]{8}) capture=([0-9]{1,12}) output=([0-9]{1,12})(?= |\r?$)/gmi)].at(-1);
+    const playback = [...spatial.matchAll(/^(?:Spotify|YTMDesktop|Apple Music|external player) WASAPI -> XAudio2: hr=([0-9a-f]{8}) capture=([0-9]{1,12}) output=([0-9]{1,12})(?= |\r?$)/gmi)].at(-1);
     const loaderErrors = [...loader.matchAll(/SpotifyRadioTrial[^\r\n]{0,100}(?:Windows error|code[=: ]+)\s*([0-9]{1,5})(?![0-9])/gi)]
         .slice(-12).map(result => Number(result[1]));
     return {
         format: 'spotify-radio-setup-diagnostics/1',
-        setup: '1.1.3-experimental',
+        setup: /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version) ? version : null,
+        setupBuildSha256: /^[0-9a-f]{64}$/.test(buildHash) ? buildHash : null,
         managedInstallation: installed,
         viceHookPresent,
         audio: {
@@ -43,7 +48,7 @@ export function diagnosticReport({snapshot, spatial, metadata, viceHook, loader,
             alternativeDevices: route ? Number(route[3]) : null,
             selectedSourceOnConfirmedOutput: route ? route[4] === '1' : null,
             selectedSourceOnOtherOutput: route ? route[5] === '1' : null,
-            runtimeActive: /Spatial (?:Spotify|YTMDesktop|external player) active: verified alternate source/.test(spatial),
+            runtimeActive: /Spatial (?:Spotify|YTMDesktop|Apple Music|external player) active: verified alternate source/.test(spatial),
             runtimeUnverifiedOutput: spatial.includes('no verified silent output'),
             runtimeWaitingForSpotify: spatial.includes('Waiting for an exclusive Spotify session'),
             routeAbortCount: matches(spatial, /\[diag\] route_abort /g),
@@ -51,6 +56,19 @@ export function diagnosticReport({snapshot, spatial, metadata, viceHook, loader,
             lastCaptureHresult: playback ? playback[1] : null,
             lastCapturedPackets: playback ? Number(playback[2]) : null,
             lastSubmittedPackets: playback ? Number(playback[3]) : null,
+        },
+        controls: {
+            sonyMapMode: (() => {
+                const mode=[...(viceHook+'\n'+loader).matchAll(/\[SpotifyControls\] Sony swipe path (enabled \(map\)|disabled; requires LARP_DS_TOUCHPAD=map|disabled by settings)/g)].at(-1);
+                return mode ? mode[1]==='enabled (map)' : null;
+            })(),
+            nativeSonySwipes: matches(viceHook+'\n'+loader,/\[SpotifyControls\] Sony swipe (?:left: next|right: previous)\./g),
+            nativeValveSwipes: matches(viceHook+'\n'+loader,/\[SpotifyControls\] Valve swipe (?:left: next|right: previous)\./g),
+            stationChangedRejections: matches(viceHook+'\n'+loader,/\[SpotifyControls\] Swipe rejected: custom station no longer selected\./g),
+            nextAccepted: matches(metadata,/Next track command accepted\./g),
+            previousAccepted: matches(metadata,/Previous track command accepted\./g),
+            transportNotConfirmed: matches(metadata,/(?:Next|Previous) track command not confirmed\./g),
+            transportRejected: matches(metadata,/Track command rejected:/g),
         },
         bridge: {
             connected: metadata.includes('Connected to LARP native radio station.'),
