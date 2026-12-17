@@ -1,5 +1,6 @@
 // LARP native-loader prototype. New runtime entry; no archive or save writes.
 #include <windows.h>
+#include "LarpLock.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -96,20 +97,32 @@ bool matches(uintptr_t address, const uint8_t (&wanted)[N]) {
 #include "MetadataPreview.h"
 #include "NativeMetadata.h"
 
-bool supported(uintptr_t base) {
+bool compatibleLock(uintptr_t base, HMODULE module) {
+    if (larp_lock::stock(base + enterLockCode)) return true;
+    const auto directory = moduleDirectory(module);
+    if (directory.empty()) return false;
+    const auto ini = directory + L"SpotifyRadio.ini";
+    if (const auto reason = larp_lock::rejection(base + enterLockCode, base + 0x4d9da60, ini.c_str())) {
+        logLine(reason);
+        return false;
+    }
+    logLine("[RadioTTAS] Verified LARP 0.6.3 TTAS lock and queue.");
+    return true;
+}
+
+bool supported(uintptr_t base, HMODULE module) {
     constexpr uint8_t count[]{0x48,0x8b,0x05,0x61,0x4a,0xf5,0x05,0x8b,0x80,0x64,0x09,0,0,0xc3};
     constexpr uint8_t lookup[]{0x39,0x91,0x40,0x08,0,0,0x76,0x08,0x89,0xd0,0x48,0x8b,0x44,0xc1,0x40,0xc3,0x31,0xc0,0xc3};
     constexpr uint8_t allocate[]{0xba,0x10,0,0,0,0xe9,0x36,0x50,0xe0,0xff};
     constexpr uint8_t construct[]{0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xec,0x38,0xc5,0xf8,0x29,0x74,0x24,0x20,0x48,0x89,0xd7,0x48,0x89,0xce,0xe8};
     constexpr uint8_t initialize[]{0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x81,0xec,0x80,0,0,0,0xc5,0xf9,0x7f,0x7c,0x24,0x70,0xc5};
     constexpr uint8_t append[]{0x48,0x63,0x87,0x40,0x08,0,0,0x8d,0x48,0x01,0x89,0x8f,0x40,0x08,0,0,0x4c,0x89,0x64,0xc7,0x40};
-    constexpr uint8_t enter[]{0x41,0x57,0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xec,0x28,0x8b,0x69,0x1c,0x48};
     constexpr uint8_t leave[]{0x48,0x8b,0x01,0xff,0x49,0x10,0x75,0x2a,0x49,0xb8,0,0,0,0,0xff,0xff};
     return base && getGameVersion() == xboxBuild &&
         matches(base + 0x4c08390, count) && matches(base + 0x5335960, lookup) &&
         matches(base + stationAllocator, allocate) && matches(base + stationConstructor, construct) &&
         matches(base + stationInitializer, initialize) && matches(base + 0x19843c9, append) &&
-        matches(base + enterLockCode, enter) && matches(base + leaveLockCode, leave) &&
+        matches(base + leaveLockCode, leave) && compatibleLock(base, module) &&
         nativeExists(countNative) && nativeExists(indexNative) && nativeExists(nameNative) &&
         nativeExists(retuningNative) && nativeExists(pedNative) && nativeExists(seatedNative);
 }
@@ -745,7 +758,7 @@ void requestRadioStop() {
 void runRadio(HMODULE module) {
     const DWORD pid = GetCurrentProcessId();
     const auto base = reinterpret_cast<uintptr_t>(getGameBase());
-    if (!supported(base) || !vehicle_position::available() || !receiverSupported(base)) {
+    if (!supported(base, module) || !vehicle_position::available() || !receiverSupported(base)) {
         logLine("[SpotifyRadio] Required build signatures or natives are unavailable.");
         return;
     }

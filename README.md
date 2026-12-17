@@ -37,6 +37,8 @@ See the [bilingual installation guide](INSTALL.txt) for routing, updates and res
 
 ## Experimental controls and troubleshooting
 
+**LARP More Better 0.6.3** can keep its TTAS optimization enabled. In `SpotifyRadio.ini`, `[Compatibility]` defaults to `SpinlockCompatibility=Auto`. The original lock stays supported on all runners. For a modified lock, Auto checks the runner SHA-256 against the two 0.6.3 release builds and verifies the lock and queue layouts. Set `SpinlockCompatibility=StockOnly` and restart to require the original lock. Unknown values use StockOnly. Look for `[RadioTTAS]` in the loader log if the original WKTT broadcast continues.
+
 With the game focused and the custom station selected and highlighted in the open radio selector, use **J** or **Square / Xbox X** for the previous track and **L** or **Circle / Xbox B** for the next track. Play/pause defaults to **Ctrl+Alt+K**. Bindings can be changed or disabled in `[Controls]` in `SpotifyRadio.ini`. The controls can respond late or miss an input, and desktop transport depends on the selected app’s media session.
 
 Audio may briefly cut out or fail to start on some combinations of game build, loader, source and device. If Spotify or YTMDesktop is silent, check its alternate output with the runner closed. When reporting a reproducible issue, give the game build, loader and version, source, and steps. The installer’s **Diagnostics** export is preferable to publishing full personal logs. [Report an issue](https://github.com/alexguale0508/LARP-SpotifyRadio/issues).
